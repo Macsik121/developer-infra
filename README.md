@@ -11,7 +11,12 @@
 
 ## 1. Требования
 
-- **Docker Engine + Docker Compose v2** (`docker compose version`).
+- **Docker Engine + Docker Compose v2** (`docker compose version`). 
+You can satisfy this requirement and install it through running:
+```bash
+sudo chmod +x setup-docker.sh
+sudo ./setup-docker.sh
+```
 - **Windows:** Docker Desktop (WSL2 backend для нативного окна WSLg; либо Hyper-V backend в режиме `headless`).
 - **Linux Desktop / Remote Server:** Docker Engine с доступом к `/dev/net/tun` и `NET_ADMIN`.
 
@@ -142,10 +147,14 @@ ssh -L 8080:127.0.0.1:8080 -L 6901:127.0.0.1:6901 -L 20128:127.0.0.1:20128 user@
 
 ## 5. Шпаргалка по ежедневной работе (Day-2 Operations)
 
+*Note:* Real container name is : devbox-main-ubuntu-dev-1
+
 | Задача | Команда на хосте |
 | :--- | :--- |
-| Зайти в работающий контейнер как `coder` | `docker compose exec -it -u coder -w /home/coder/workspace ubuntu-dev bash` |
-| Зайти в контейнер с правами `root` *(пароль не нужен — `sudo` удалён для `coder`)* | `docker compose exec -it -u root ubuntu-dev bash` |
+| Find the `docker exec` commands | `cat README.md | grep exec`  |
+| Find the commands to deploy a container to the machine | `cat READEM.md | grep run-env.` |
+| Зайти в работающий контейнер как `coder` | `docker compose exec -it -u coder -w /home/coder/workspace devbox-main-ubuntu-dev-1 bash` |
+| Зайти в контейнер с правами `root` *(пароль не нужен — `sudo` удалён для `coder`)* | `docker compose exec -it -u root devebox-main-ubuntu-dev-1 bash` |
 | Посмотреть состояние всех сервисов `supervisord` | `docker compose exec -u root ubuntu-dev supervisorctl status` |
 | Открыть Chromium повторно после закрытия | `docker compose exec -u coder ubuntu-dev open-chromium` *(или `open-chromium --proxy`)* |
 | Посмотреть логи `sing-box` / updater / watchdog | `docker compose exec -u root ubuntu-dev tail -n 50 /var/log/supervisor/sing-box.err.log` |
