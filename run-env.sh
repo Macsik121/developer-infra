@@ -22,7 +22,7 @@ usage() {
 Usage: ./run-env.sh [OPTIONS]
 
 Options:
-  --mode <headless|wslg>   Compose display profile (default: headless)
+  --mode <headless|x11|wslg> Compose display profile (default: headless; use 'x11' for native Ubuntu/Linux desktop window)
   --profile <lite|full>    Image profile: 'lite' (fast VPN + Chromium) or 'full' (IDE + AI stack; default from .env or full)
   --env-file <path>        Path to .env file (default: .env)
   --check-ports            Inspect host port availability / owners & host VPN status, then exit
@@ -50,8 +50,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$MODE" in
-    headless|wslg) ;;
-    *) echo "ERROR: --mode must be 'headless' or 'wslg'." >&2; exit 1 ;;
+    headless|x11|wslg) ;;
+    *) echo "ERROR: --mode must be 'headless', 'x11', or 'wslg'." >&2; exit 1 ;;
 esac
 
 # 1. Preflight: Docker & Compose v2
@@ -238,6 +238,17 @@ mkdir -p "$WORKSPACE_DIR"
 COMPOSE_FILES=(-f docker-compose.yaml)
 if [[ "$MODE" == "wslg" ]]; then
     COMPOSE_FILES+=(-f docker-compose.wslg.yaml)
+elif [[ "$MODE" == "x11" ]]; then
+    export HOST_DISPLAY="${DISPLAY:-:0}"
+    if [[ ! -d /tmp/.X11-unix ]]; then
+        echo "[run-env] WARNING: /tmp/.X11-unix not found on host; container will fall back to noVNC (:99)." >&2
+    elif command -v xhost >/dev/null 2>&1; then
+        xhost +local: >/dev/null 2>&1 || true
+        echo "[run-env] X11 mode: forwarding host DISPLAY=${HOST_DISPLAY} (granted local access via 'xhost +local:')."
+    else
+        echo "[run-env] X11 mode: forwarding host DISPLAY=${HOST_DISPLAY} (install 'x11-xserver-utils' or run 'xhost +local:' if window is denied)."
+    fi
+    COMPOSE_FILES+=(-f docker-compose.x11.yaml)
 else
     COMPOSE_FILES+=(-f docker-compose.headless.yaml)
 fi
@@ -246,14 +257,13 @@ export DEV_INFRA_PROFILE="$PROFILE"
 export DOCKER_BUILDKIT=1
 export COMPOSE_DOCKER_CLI_BUILD=1
 
-# 5. Host DNS preflight (catches broken [::1]:53 / empty resolv.conf on fresh Linux VMs before docker fails)
+# 5. Host DNS preflight (catches broken [::1]:53 / sleeping systemd-resolved on Ubuntu VMs before docker fails)
 if [[ "$NO_BUILD" -eq 0 ]] && command -v getent >/dev/null 2>&1; then
     REG_HOST="${IMAGE_REPO%%/*}"
-    if ! getent ahosts "$REG_HOST" >/dev/null 2>&1 && ! getent ahosts "public.ecr.aws" >/dev/null 2>&1; then
-        echo "[run-env] WARNING: Host DNS failed to resolve '${REG_HOST}' and 'public.ecr.aws'!" >&2
-        echo "          On Ubuntu VMs (e.g. osboxes), 'lookup ... on [::1]:53: connection refused' means host DNS is broken." >&2
-        echo "          Quick fix: add '\"dns\": [\"1.1.1.1\", \"8.8.8.8\"]' to /etc/docker/daemon.json & run 'sudo systemctl restart docker'," >&2
-        echo "          and check /etc/resolv.conf (or set BASE_IMAGE / APT_MIRROR in ${ENV_FILE})." >&2
+    if ! getent ahosts "$REG_HOST" >/dev/null 2>&1 && ! getent ahosts "github.com" >/dev/null 2>&1; then
+        echo "[run-env] WARNING: Host DNS failed to resolve '${REG_HOST}' and 'github.com'!" >&2
+        echo "          On Ubuntu VMs (e.g. osboxes), try: sudo systemctl restart systemd-resolved" >&2
+        echo "          Or set '\"dns\": [\"1.1.1.1\", \"8.8.8.8\"]' in /etc/docker/daemon.json & restart docker." >&2
     fi
 fi
 
@@ -277,18 +287,30 @@ fi
 
 echo ""
 if [[ "$PROFILE" == "lite" ]]; then
-    echo "Ready (profile=lite: VPN + Chromium verification build):"
-    echo "  noVNC       : http://${BIND_HOST}:${NOVNC_PORT}/vnc.html"
+    echo "Ready (profile=lite: VPN + Chromium verification build, mode=${MODE}):"
+    if [[ "$MODE" == "x11" ]]; then
+        echo "  Chromium    : Native host X11 window (DISPLAY=${HOST_DISPLAY:-:0})"
+    else
+        echo "  noVNC       : http://${BIND_HOST}:${NOVNC_PORT}/vnc.html"
+    fi
     echo "  VPN status  : ./vpn-ctl.sh status  (in Chromium: http://127.0.0.1:9099)"
     echo "  Diagnostics : ./diag-env.sh"
-    echo "  Upgrade full: ./run-env.sh --profile full --auto-port"
+    echo "  Upgrade full: ./run-env.sh --mode ${MODE} --profile full --auto-port"
 else
-    echo "Ready (profile=full):"
+    echo "Ready (profile=full, mode=${MODE}):"
     echo "  code-server : http://${BIND_HOST}:${CODE_PORT}"
-    echo "  noVNC       : http://${BIND_HOST}:${NOVNC_PORT}/vnc.html"
+    if [[ "$MODE" == "x11" ]]; then
+        echo "  Chromium    : Native host X11 window (DISPLAY=${HOST_DISPLAY:-:0})"
+    else
+        echo "  noVNC       : http://${BIND_HOST}:${NOVNC_PORT}/vnc.html"
+    fi
     echo "  OmniRoute   : http://${BIND_HOST}:${OMNI_PORT}"
     echo "  VPN status  : ./vpn-ctl.sh status  (in Chromium: http://127.0.0.1:9099)"
     echo "  Claude Code : docker compose --env-file ${ENV_FILE} exec -it -u coder ubuntu-dev start-claude"
+fi
+if [[ "$MODE" == "headless" && -n "${DISPLAY:-}" ]]; then
+    echo "  Desktop tip : Detected host DISPLAY=${DISPLAY}. For a native Chromium window on your Linux desktop, run:"
+    echo "                ./run-env.sh --mode x11 --profile ${PROFILE} --auto-port --detach"
 fi
 echo ""
 

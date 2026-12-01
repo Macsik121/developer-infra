@@ -90,6 +90,10 @@ class TestComposeAndCli(unittest.TestCase):
         self.assertIn("DISPLAY=:99", headless)
         self.assertIn("/tmp/.X11-unix", headless)
 
+        x11 = (ROOT / "docker-compose.x11.yaml").read_text(encoding="utf-8")
+        self.assertIn("/tmp/.X11-unix:/tmp/.X11-unix", x11)
+        self.assertIn("HOST_DISPLAY", x11)
+
     def test_env_example_covers_all_compose_variables(self):
         base = (ROOT / "docker-compose.yaml").read_text(encoding="utf-8")
         env_text = (ROOT / ".env.example").read_text(encoding="utf-8")
@@ -109,6 +113,11 @@ class TestComposeAndCli(unittest.TestCase):
         self.assertIn("LANG=C.UTF-8", df)
         self.assertIn("LC_ALL=C.UTF-8", df)
         self.assertIn("vpn-status-server.py", df)
+        self.assertIn("/etc/xdg/dunst/dunstrc", df)
+
+        dunstrc = (ROOT / "container" / "dunstrc").read_text(encoding="utf-8")
+        self.assertIn("[urgency_critical]", dunstrc)
+        self.assertNotRegex(dunstrc, r"(?m)^\s*timeout\s*=\s*0\s*$")
 
     def test_powershell_scripts_structure_and_isolation(self):
         for ps_name in ["start-claude.ps1", "run-env.ps1", "vpn-ctl.ps1", "collect-logs.ps1", "diag-env.ps1"]:
@@ -164,11 +173,18 @@ class TestComposeAndCli(unittest.TestCase):
         self.assertIn("[1/4.1]", diag_ps1)
         self.assertIn("[2/4.4]", diag_ps1)
         self.assertIn("[3/4.4]", diag_ps1)
+        self.assertIn("generate_204", diag_ps1)
+        self.assertIn("api.ip.sb/geoip", diag_ps1)
         diag_sh = (ROOT / "diag-env.sh").read_text(encoding="utf-8")
         self.assertIn("collect-logs.sh", diag_sh)
         self.assertIn("[1/4.1]", diag_sh)
         self.assertIn("[2/4.4]", diag_sh)
         self.assertIn("[3/4.4]", diag_sh)
+        self.assertIn("generate_204", diag_sh)
+        self.assertIn("api.ip.sb/geoip", diag_sh)
+        smoke_sh = (ROOT / "scripts" / "smoke-test.sh").read_text(encoding="utf-8")
+        self.assertIn("generate_204", smoke_sh)
+        self.assertIn("api.ip.sb/geoip", smoke_sh)
 
     def test_start_claude_sh_uses_writable_models_path(self):
         sc_sh = (ROOT / "start-claude.sh").read_text(encoding="utf-8")
@@ -185,7 +201,7 @@ class TestComposeAndCli(unittest.TestCase):
             "External syntax frontend requires Docker Hub (breaks restricted networks)",
         )
         self.assertNotIn("--mount=type=cache", df, "BuildKit cache mounts require external syntax frontend on older parsers")
-        self.assertIn("ARG BASE_IMAGE=public.ecr.aws/ubuntu/ubuntu:24.04", df)
+        self.assertIn("ARG BASE_IMAGE=ubuntu:24.04", df)
         self.assertIn("FROM ${BASE_IMAGE} AS base-net", df)
         self.assertIn("ARG APT_MIRROR=", df)
         self.assertIn("ARG NPM_REGISTRY=", df)
@@ -201,7 +217,7 @@ class TestComposeAndCli(unittest.TestCase):
 
         compose = (ROOT / "docker-compose.yaml").read_text(encoding="utf-8")
         self.assertIn("target: ${DEV_INFRA_PROFILE:-full}", compose)
-        self.assertIn("BASE_IMAGE: ${BASE_IMAGE:-public.ecr.aws/ubuntu/ubuntu:24.04}", compose)
+        self.assertIn("BASE_IMAGE: ${BASE_IMAGE:-ubuntu:24.04}", compose)
         self.assertIn("APT_MIRROR: ${APT_MIRROR:-}", compose)
         self.assertIn("NPM_REGISTRY: ${NPM_REGISTRY:-}", compose)
         self.assertIn("dev.infra.profile=${DEV_INFRA_PROFILE:-full}", compose)
@@ -241,6 +257,7 @@ class TestComposeAndCli(unittest.TestCase):
         self.assertIn("target: lite", ci_text)
         self.assertIn("docker-compose.wslg.yaml", ci_text)
         self.assertIn("docker-compose.headless.yaml", ci_text)
+        self.assertIn("docker-compose.x11.yaml", ci_text)
 
         rel_text = rel_path.read_text(encoding="utf-8")
         self.assertIn("packages: write", rel_text)
@@ -269,6 +286,8 @@ class TestComposeAndCli(unittest.TestCase):
 
         re_sh = (ROOT / "run-env.sh").read_text(encoding="utf-8")
         self.assertIn("--local-build)", re_sh)
+        self.assertIn("docker-compose.x11.yaml", re_sh)
+        self.assertIn("xhost +local:", re_sh)
         self.assertIn("DEV_INFRA_IMAGE", re_sh)
         self.assertIn("pull ubuntu-dev", re_sh)
         self.assertIn("up -d --no-build", re_sh)

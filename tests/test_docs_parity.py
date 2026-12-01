@@ -23,6 +23,7 @@ class TestDocsParity(unittest.TestCase):
             "docker-compose.yaml",
             "docker-compose.wslg.yaml",
             "docker-compose.headless.yaml",
+            "docker-compose.x11.yaml",
             ".env.example",
             "sing-box/config.json.example",
             "run-env.ps1",

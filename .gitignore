@@ -14,13 +14,16 @@ sing-box/*.db-wal
 sing-box/what-is-my-ip*
 sing-box/sing-box-*/
 
-# User workspace, diagnostics & local archives
+# User workspace & local data
 workspace/
 diagnostics/
 *.log
 *.pid
-*.zip
-*.tar.gz
+
+# AI Studio web console build / runtime artifacts
+node_modules/
+dist/
+.playwright-cli/
 
 # OS & editor artifacts
 .DS_Store
@@ -32,3 +35,7 @@ Thumbs.db
 __pycache__/
 *.pyc
 .pytest_cache/
+
+# Local release archives
+*.zip
+*.tar.gz

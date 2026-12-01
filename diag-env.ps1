@@ -353,32 +353,106 @@ if ($dnsRes.ExitCode -eq 0 -and $dnsRes.Stdout -match "\d+\.\d+\.\d+\.\d+") {
     Record-Check "FAIL" "DNS resolution" "Failed to resolve hostnames (see 02-network-audit.txt)"
 }
 
+$l7ProbeScript = @'
+PROXY_ARGS=()
+[[ -n "${DIAG_PROXY:-}" ]] && PROXY_ARGS=(--proxy "$DIAG_PROXY")
+
+L7_204_OK=0
+for u204 in https://www.gstatic.com/generate_204 https://cp.cloudflare.com/generate_204; do
+    code="$(curl -4 -sS "${PROXY_ARGS[@]}" -o /dev/null -w '%{http_code}' --max-time 6 "$u204" 2>&1 || true)"
+    echo ">>> 204 probe ${u204} -> ${code}"
+    if [[ "$code" == "204" || "$code" == "200" ]]; then
+        L7_204_OK=1
+        break
+    fi
+done
+
+GEO_OK=0
+GEO_INFO=""
+for pair in \
+    "api.ip.sb|https://api.ip.sb/geoip" \
+    "ipwho.is|https://ipwho.is/" \
+    "ipinfo.io|https://ipinfo.io/json" \
+    "ifconfig.me|https://ifconfig.me/ip"; do
+    prov="${pair%%|*}"
+    url="${pair#*|}"
+    tmp_body="$(mktemp)"
+    http_code="$(curl -4 -sS "${PROXY_ARGS[@]}" -A 'curl/8.5.0' -o "$tmp_body" -w '%{http_code}' --max-time 5 "$url" 2>"${tmp_body}.err" || true)"
+    body="$(cat "$tmp_body" 2>/dev/null || true)"
+    err="$(cat "${tmp_body}.err" 2>/dev/null || true)"
+    rm -f "$tmp_body" "${tmp_body}.err"
+    echo ">>> geoip ${prov} (${url}) http=${http_code}"
+    [[ -n "$err" ]] && echo "    stderr: ${err}"
+    if [[ "$http_code" == "429" ]]; then
+        echo "    note: ${prov} returned HTTP 429 (shared VPN IP rate limit)"
+        continue
+    fi
+    if [[ "$http_code" == "200" && -n "$body" ]]; then
+        parsed="$(printf '%s' "$body" | python3 -c '
+import json, re, sys
+raw = sys.stdin.read().strip()
+if raw.startswith("{"):
+    try:
+        d = json.loads(raw)
+    except Exception:
+        sys.exit(1)
+    if d.get("success") is False or d.get("error"):
+        sys.exit(1)
+    ip = str(d.get("ip") or "").strip()
+    cc = str(d.get("country_code") or d.get("country") or "?").strip()
+    if ip:
+        print(f"{ip}|{cc}")
+        sys.exit(0)
+    sys.exit(1)
+elif re.match(r"^[0-9a-fA-F:.]{3,45}$", raw):
+    print(f"{raw}|?")
+    sys.exit(0)
+sys.exit(1)
+' 2>/dev/null || true)"
+        if [[ -n "$parsed" ]]; then
+            ip_val="${parsed%%|*}"
+            cc_val="${parsed#*|}"
+            GEO_OK=1
+            GEO_INFO="${ip_val} / ${cc_val} via ${prov}"
+            echo "    parsed: ${GEO_INFO}"
+            break
+        fi
+    fi
+done
+
+if [[ "$GEO_OK" -eq 1 ]]; then
+    echo "L7_RESULT=OK|${GEO_INFO}"
+elif [[ "$L7_204_OK" -eq 1 ]]; then
+    echo "L7_RESULT=OK_204|HTTP 204 verified (GeoIP rate-limited)"
+else
+    echo "L7_RESULT=FAIL|All L7 HTTPS probes failed"
+fi
+'@
+
 # Real L7 HTTPS through TUN
-Write-Step "[2/4.4] Testing L7 HTTPS via TUN (curl https://ipinfo.io/json, timeout 7s)..."
-$curlTun = Invoke-DockerClean @("exec", "-u", "coder", $containerId, "curl", "-4", "-sS", "-v", "--max-time", "7", "https://ipinfo.io/json")
-Append-Section $netFile "L7 HTTPS via TUN (curl https://ipinfo.io/json)" ("exit=$($curlTun.ExitCode)`r`n" + $curlTun.Combined)
-$l7TunOk = ($curlTun.ExitCode -eq 0 -and $curlTun.Stdout -match '"ip"\s*:')
+Write-Step "[2/4.4] Testing L7 HTTPS via TUN (generate_204 + multi-provider GeoIP)..."
+$curlTun = Invoke-DockerClean @("exec", "-i", "-u", "coder", $containerId, "bash", "-s") $l7ProbeScript
+Append-Section $netFile "L7 HTTPS via TUN (generate_204 + multi-provider GeoIP)" $curlTun.Combined
+$tunResMatch = [regex]::Match($curlTun.Stdout, "(?m)^L7_RESULT=(OK|OK_204|FAIL)\|(.+)$")
+$l7TunOk = ($tunResMatch.Success -and ($tunResMatch.Groups[1].Value -eq "OK" -or $tunResMatch.Groups[1].Value -eq "OK_204"))
 if ($l7TunOk) {
-    $ipMatch = [regex]::Match($curlTun.Stdout, '"ip"\s*:\s*"([^"]+)"')
-    $ccMatch = [regex]::Match($curlTun.Stdout, '"country"\s*:\s*"([^"]+)"')
-    $ipTxt = "ok"
-    if ($ipMatch.Success) { $ipTxt = $ipMatch.Groups[1].Value }
-    $ccTxt = "?"
-    if ($ccMatch.Success) { $ccTxt = $ccMatch.Groups[1].Value }
-    Record-Check "PASS" "L7 HTTPS via TUN (ipinfo.io)" "OK ($ipTxt / $ccTxt)"
+    $tunDetail = $tunResMatch.Groups[2].Value.Trim()
+    Record-Check "PASS" "L7 HTTPS via TUN" ("OK (" + $tunDetail + ")")
 } else {
-    Record-Check "FAIL" "L7 HTTPS via TUN (ipinfo.io)" "FAILED (exit=$($curlTun.ExitCode)) - see 02-network-audit.txt"
+    Record-Check "FAIL" "L7 HTTPS via TUN" "FAILED - see 02-network-audit.txt"
 }
 
 # Real L7 HTTPS through internal mixed proxy 127.0.0.1:2080
-Write-Step "[2/4.5] Testing L7 HTTPS via internal proxy 127.0.0.1:2080 (timeout 7s)..."
-$curlProxy = Invoke-DockerClean @("exec", "-u", "coder", $containerId, "curl", "-4", "-sS", "--proxy", "http://127.0.0.1:2080", "--max-time", "7", "https://ipinfo.io/json")
-Append-Section $netFile "L7 HTTPS via internal proxy (127.0.0.1:2080)" ("exit=$($curlProxy.ExitCode)`r`n" + $curlProxy.Combined)
-$l7ProxyOk = ($curlProxy.ExitCode -eq 0 -and $curlProxy.Stdout -match '"ip"\s*:')
+Write-Step "[2/4.5] Testing L7 HTTPS via internal proxy 127.0.0.1:2080..."
+$curlProxy = Invoke-DockerClean @("exec", "-i", "-u", "coder", "-e", "DIAG_PROXY=http://127.0.0.1:2080", $containerId, "bash", "-s") $l7ProbeScript
+Append-Section $netFile "L7 HTTPS via internal proxy (127.0.0.1:2080)" $curlProxy.Combined
+$prxResMatch = [regex]::Match($curlProxy.Stdout, "(?m)^L7_RESULT=(OK|OK_204|FAIL)\|(.+)$")
+$l7ProxyOk = ($prxResMatch.Success -and ($prxResMatch.Groups[1].Value -eq "OK" -or $prxResMatch.Groups[1].Value -eq "OK_204"))
 if ($l7ProxyOk) {
-    Record-Check "PASS" "L7 HTTPS via proxy :2080" "OK"
+    $prxDetail = $prxResMatch.Groups[2].Value.Trim()
+    Record-Check "PASS" "L7 HTTPS via proxy :2080" ("OK (" + $prxDetail + ")")
 } else {
-    Record-Check "WARN" "L7 HTTPS via proxy :2080" "FAILED (exit=$($curlProxy.ExitCode))"
+    Record-Check "WARN" "L7 HTTPS via proxy :2080" "FAILED - see 02-network-audit.txt"
 }
 
 # Local services check (uses /healthz with fallback to /api/status?fast=1 so broken VPN never stalls check)

@@ -482,6 +482,77 @@ class TestContainerScripts(unittest.TestCase):
         banner = (ROOT / "container/bashrc-vpn-banner.sh").read_text(encoding="utf-8")
         self.assertNotIn("vpn-ctl status |", banner)
 
+    @unittest.skipIf(os.name == "nt", "POSIX shell test — run inside Docker container on Windows")
+    def test_vpn_watchdog_boot_grace_and_chromium_only_notifications(self):
+        with tempfile.TemporaryDirectory() as td:
+            bin_dir = Path(td) / "bin"
+            run_dir = Path(td) / "run"
+            (run_dir / "vpn").mkdir(parents=True)
+            bin_dir.mkdir()
+            (run_dir / "vpn" / "mode").write_text("strict\n", encoding="utf-8")
+            (run_dir / "vpn" / "state").write_text("BOOTSTRAPPING\n", encoding="utf-8")
+
+            notify_log = Path(td) / "notify.log"
+            # sing-tun is NOT up yet (simulating initial boot)
+            self._make_exec(bin_dir / "ip", "#!/bin/sh\nexit 1\n")
+            self._make_exec(bin_dir / "pgrep", "#!/bin/sh\nexit 0\n")
+            self._make_exec(
+                bin_dir / "notify-send",
+                f'#!/bin/sh\necho "$*" >> "{notify_log}"\nexit 0\n',
+            )
+            fake_detect = self._make_exec(bin_dir / "detect.sh", "#!/bin/sh\necho :99\n")
+
+            env = os.environ.copy()
+            env.update(
+                {
+                    "PATH": f"{bin_dir}:{env['PATH']}",
+                    "DEV_INFRA_RUN_DIR": str(run_dir),
+                    "DISPLAY_DETECT_BIN": str(fake_detect),
+                    "VPN_GUI_NOTIFICATIONS": "1",
+                    "VPN_BOOT_GRACE_SECONDS": "35",
+                    "VPN_WATCHDOG_ONCE": "1",
+                }
+            )
+
+            # 1. During initial BOOTSTRAPPING grace window, stay BOOTSTRAPPING & emit zero alerts
+            res_boot = subprocess.run(
+                ["bash", str(ROOT / "container/vpn-watchdog.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_boot.returncode, 0, res_boot.stderr)
+            self.assertEqual((run_dir / "vpn" / "state").read_text().strip(), "BOOTSTRAPPING")
+            self.assertFalse(notify_log.exists(), "Must not fire red alert card during initial boot grace period")
+
+            # 2. After VPN was UP and drops, NO alert should fire if Chromium is NOT running
+            (run_dir / "vpn" / "state").write_text("UP\n", encoding="utf-8")
+            self._make_exec(bin_dir / "pgrep", "#!/bin/sh\nexit 1\n")
+            res_no_chrome = subprocess.run(
+                ["bash", str(ROOT / "container/vpn-watchdog.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_no_chrome.returncode, 0, res_no_chrome.stderr)
+            self.assertEqual((run_dir / "vpn" / "state").read_text().strip(), "DOWN_STRICT")
+            self.assertFalse(notify_log.exists(), "Must not fire GUI alert when Chromium is not running")
+
+            # 3. When Chromium IS running and sing-tun drops, alert fires with finite timeout + stack-tag
+            (run_dir / "vpn" / "state").write_text("UP\n", encoding="utf-8")
+            self._make_exec(bin_dir / "pgrep", "#!/bin/sh\nexit 0\n")
+            res_chrome = subprocess.run(
+                ["bash", str(ROOT / "container/vpn-watchdog.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_chrome.returncode, 0, res_chrome.stderr)
+            self.assertTrue(notify_log.exists(), "Expected alert when Chromium is running")
+            logged = notify_log.read_text(encoding="utf-8")
+            self.assertIn("-t 8000", logged)
+            self.assertIn("string:x-dunst-stack-tag:dev-infra-vpn", logged)
+
 
 if __name__ == "__main__":
     unittest.main()

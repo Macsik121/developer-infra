@@ -64,12 +64,12 @@ for svc in "${CORE_SVCS[@]}"; do
     fi
 done
 
-if [[ "$ACTIVE_DISPLAY" == ":0" ]]; then
+if [[ "$ACTIVE_DISPLAY" != ":99" ]]; then
     for svc in xvfb fluxbox x11vnc novnc; do
         if echo "$SUP_OUT" | grep -E "^${svc}[[:space:]]+FATAL" >/dev/null; then
-            fail "WSLg mode (:0): '${svc}' entered FATAL state (expected clean EXITED)"
+            fail "Native X11 mode (${ACTIVE_DISPLAY}): '${svc}' entered FATAL state (expected clean EXITED)"
         else
-            pass "WSLg mode (:0): fallback service '${svc}' cleanly skipped (no FATAL)"
+            pass "Native X11 mode (${ACTIVE_DISPLAY}): fallback service '${svc}' cleanly skipped (no FATAL)"
         fi
     done
 else
@@ -95,11 +95,19 @@ else
     fail "Internal VPN Status Dashboard API (127.0.0.1:9099/api/status) failed"
 fi
 
-if IP_JSON="$(dc_coder curl -fsS --max-time 8 https://ipinfo.io 2>/dev/null)"; then
-    COUNTRY="$(printf '%s' "$IP_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("country","?"))' 2>/dev/null || echo "?")"
-    pass "Egress reachable via VPN (country=${COUNTRY})"
+EGRESS_204="$(dc_coder curl -4 -sS -o /dev/null -w '%{http_code}' --max-time 6 https://www.gstatic.com/generate_204 2>/dev/null || true)"
+if [[ "$EGRESS_204" == "204" || "$EGRESS_204" == "200" ]]; then
+    GEO_CC="$(dc_coder bash -c '
+for u in https://api.ip.sb/geoip https://ipwho.is/ https://ipinfo.io/json; do
+    out="$(curl -4 -fsS -A "curl/8.5.0" --max-time 4 "$u" 2>/dev/null || true)"
+    cc="$(printf "%s" "$out" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d.get(\"success\") is not False and not d.get(\"error\"); print(d.get(\"country_code\") or d.get(\"country\") or \"?\")" 2>/dev/null || true)"
+    if [ -n "$cc" ]; then echo "$cc"; exit 0; fi
+done
+echo "rate-limited"
+' 2>/dev/null | tr -d '\r\n' || echo "?")"
+    pass "Egress reachable via VPN (HTTP ${EGRESS_204}, country=${GEO_CC})"
 else
-    fail "Egress check (https://ipinfo.io) failed"
+    fail "Egress check (generate_204) failed (http=${EGRESS_204:-err})"
 fi
 
 # 4. Local services inside container
@@ -113,14 +121,14 @@ else
     fi
 fi
 
-if [[ "$ACTIVE_DISPLAY" != ":0" ]]; then
+if [[ "$ACTIVE_DISPLAY" == ":99" ]]; then
     if dc_coder curl -fsS --max-time 3 http://127.0.0.1:6080/vnc.html >/dev/null 2>&1; then
         pass "noVNC serves /vnc.html on 6080"
     else
         fail "noVNC did not respond on 6080"
     fi
 else
-    pass "WSLg mode (:0) active — noVNC skipped as designed"
+    pass "Native X11 mode (${ACTIVE_DISPLAY}) active — noVNC skipped as designed"
 fi
 
 if [[ "$CONTAINER_PROFILE" != "lite" ]]; then

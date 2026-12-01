@@ -79,11 +79,14 @@ Get-ChildItem -Filter *.ps1 | Unblock-File
 .\run-env.ps1 -Mode headless -Profile full -AutoPort
 ```
 
-#### Linux Desktop / Удалённый Linux-сервер (изолированный noVNC)
+#### Linux Desktop / Удалённый Linux-сервер (noVNC или нативное окно X11)
 ```bash
 chmod +x run-env.sh vpn-ctl.sh diag-env.sh collect-logs.sh scripts/smoke-test.sh
 ./run-env.sh --check-ports
+# По умолчанию (изолированный noVNC на http://127.0.0.1:6901/vnc.html — подходит для серверов и SSH):
 ./run-env.sh --profile lite --auto-port --detach
+# Или с нативным окном Chromium прямо на рабочем столе Ubuntu/Linux Desktop (X11):
+./run-env.sh --mode x11 --profile lite --auto-port --detach
 ./diag-env.sh
 ./run-env.sh --profile full --auto-port
 # Принудительная локальная сборка: ./run-env.sh --profile lite --auto-port --local-build
@@ -258,19 +261,22 @@ docker run --rm --entrypoint python3 -v "$($PWD.Path):/repo:ro" -w /repo ghcr.io
 - **Конфликт портов / `WSAEACCES` на Windows (`bind: An attempt was made to access a socket in a way forbidden`):**
   - Запустите `.\run-env.ps1 -CheckPorts`, чтобы увидеть точную причину (процесс, другой контейнер `developer-infra` или `WinNAT excludedportrange`), и запускайте через `.\run-env.ps1 -AutoPort`.
 - **Ошибка `KILLSWITCH_ERROR` в статусе:** ядро хоста не поддерживает `xt_mark`. Обновите ядро WSL2 (`wsl --update`) или временно переключитесь на `direct`.
-- **Чёрный экран в noVNC или медленный Chromium под WSLg:**
-  - Убедитесь, что для Windows WSL2 используется `docker-compose.wslg.yaml` (дефолт `run-env.ps1`), а для Hyper-V/Linux — `docker-compose.headless.yaml` (`-Mode headless` / дефолт `run-env.sh`).
-  - Для WSLg (`:0`) сервисы `xvfb`/`fluxbox`/`x11vnc`/`novnc` намеренно завершаются со статусом `EXITED` (это норма, не ошибка).
+- **Чёрный экран в noVNC или окно Chromium не открывается на Ubuntu Desktop:**
+  - По умолчанию `run-env.sh` запускает изолированный режим `headless` (`docker-compose.headless.yaml`, `DISPLAY=:99`, доступ через `http://127.0.0.1:6901/vnc.html`). Чтобы окно Chromium открывалось **нативно на экране Ubuntu/Linux Desktop** (как WSLg на Windows), используйте `./run-env.sh --mode x11 --profile lite --auto-port --detach` (`docker-compose.x11.yaml`, автоматически пробрасывает `DISPLAY` и выполняет `xhost +local:`).
+  - Для Windows WSL2 используется `docker-compose.wslg.yaml` (дефолт `run-env.ps1`), а для Hyper-V — `-Mode headless`.
+  - В режимах нативного X11 (`wslg` / `x11`) сервисы `xvfb`/`fluxbox`/`x11vnc`/`novnc` намеренно завершаются со статусом `EXITED` (это норма, не ошибка).
   - Если Chromium грузит CPU под WSLg, задайте `CHROMIUM_DISABLE_GPU=1` в `.env`.
+- **`curl ipinfo.io/json` возвращает `429 Rate limit hit` или `whatismyipaddress.com` блокирует запрос (при живом VPN):**
+  - Общие выходные IP VPN-провайдеров часто попадают под лимиты `ipinfo.io` (`HTTP 429`) и антибот-фильтры Cloudflare. Для ручной проверки IP из терминала используйте `curl https://api.ip.sb/geoip` или `curl https://ifconfig.me/ip` (а `vpn-ctl status` и `diag-env` проверяют выход автоматически через `generate_204` + цепочку провайдеров).
 - **Ошибка сборки `registry-1.docker.io` / `lookup ... on [::1]:53: connection refused` (без предварительного VPN на хосте):**
   1. **Не собирайте образ локально без надобности:** свежие `run-env.sh` / `run-env.ps1` сначала тянут готовый образ `${DEV_INFRA_IMAGE}:lite` из GHCR (в обход Docker Hub).
-  2. **Сборка без Docker Hub:** `Dockerfile` больше не использует `# syntax=docker/dockerfile:1` (нет запроса в `docker.io/docker/dockerfile:1`), а базовый образ по умолчанию берётся с официального Canonical AWS ECR (`BASE_IMAGE=public.ecr.aws/ubuntu/ubuntu:24.04`). При необходимости задайте в `.env` локальные зеркала:
+  2. **Сборка без лишних обращений к Docker Hub и с зеркалами:** `Dockerfile` не использует `# syntax=docker/dockerfile:1` (нет запроса в `docker.io/docker/dockerfile:1`), а `BASE_IMAGE` по умолчанию `ubuntu:24.04` (подхватывает локальный кэш и `registry-mirrors` демона Docker). При блокировке Docker Hub или медленном `apt` задайте в `.env` локальные зеркала:
      ```env
      BASE_IMAGE=dockerhub.timeweb.cloud/library/ubuntu:24.04
      APT_MIRROR=https://mirror.yandex.ru/ubuntu
      NPM_REGISTRY=https://registry.npmmirror.com
      ```
-  3. **Если видите `lookup ... on [::1]:53: connection refused` на Linux/Ubuntu VM (например, `osboxes`):** у хоста/демона Docker сломан DNS (`/etc/resolv.conf`). Пропишите DNS и (опционально) зеркала в `/etc/docker/daemon.json` и перезапустите Docker:
+  3. **Если видите `lookup ... on [::1]:53: connection refused` на Linux/Ubuntu VM (например, `osboxes`):** перезапустите `sudo systemctl restart systemd-resolved` либо пропишите DNS и зеркала в `/etc/docker/daemon.json` и перезапустите Docker:
      ```json
      {
        "dns": ["1.1.1.1", "8.8.8.8"],
@@ -287,4 +293,5 @@ docker run --rm --entrypoint python3 -v "$($PWD.Path):/repo:ro" -w /repo ghcr.io
   ```bash
   docker compose -f docker-compose.yaml -f docker-compose.wslg.yaml config
   docker compose -f docker-compose.yaml -f docker-compose.headless.yaml config
+  docker compose -f docker-compose.yaml -f docker-compose.x11.yaml config
   ```

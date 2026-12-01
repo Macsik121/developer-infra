@@ -220,26 +220,111 @@ else
     record_check "FAIL" "DNS resolution" "Failed to resolve hostnames"
 fi
 
-step_msg "[2/4.4] Testing L7 HTTPS via TUN (curl https://ipinfo.io/json, timeout 7s)..."
-CURL_TUN="$(docker exec -u coder "$CONTAINER_ID" curl -4 -sS -v --max-time 7 https://ipinfo.io/json 2>&1)" && TUN_RC=0 || TUN_RC=$?
-append_section "$NET_FILE" "L7 HTTPS via TUN (curl https://ipinfo.io/json)" "exit=${TUN_RC}"$'\n'"${CURL_TUN}"
-L7_TUN_OK=0
-if [[ "$TUN_RC" -eq 0 ]] && printf '%s' "$CURL_TUN" | grep -q '"ip"'; then
-    L7_TUN_OK=1
-    record_check "PASS" "L7 HTTPS via TUN (ipinfo.io)" "OK"
+run_l7_probe() {
+    local proxy_url="${1:-}"
+    docker exec -i -u coder -e "DIAG_PROXY=${proxy_url}" "$CONTAINER_ID" bash -s <<'L7EOF' 2>&1 || true
+PROXY_ARGS=()
+[[ -n "${DIAG_PROXY:-}" ]] && PROXY_ARGS=(--proxy "$DIAG_PROXY")
+
+L7_204_OK=0
+for u204 in https://www.gstatic.com/generate_204 https://cp.cloudflare.com/generate_204; do
+    code="$(curl -4 -sS "${PROXY_ARGS[@]}" -o /dev/null -w '%{http_code}' --max-time 6 "$u204" 2>&1 || true)"
+    echo ">>> 204 probe ${u204} -> ${code}"
+    if [[ "$code" == "204" || "$code" == "200" ]]; then
+        L7_204_OK=1
+        break
+    fi
+done
+
+GEO_OK=0
+GEO_INFO=""
+for pair in \
+    "api.ip.sb|https://api.ip.sb/geoip" \
+    "ipwho.is|https://ipwho.is/" \
+    "ipinfo.io|https://ipinfo.io/json" \
+    "ifconfig.me|https://ifconfig.me/ip"; do
+    prov="${pair%%|*}"
+    url="${pair#*|}"
+    tmp_body="$(mktemp)"
+    http_code="$(curl -4 -sS "${PROXY_ARGS[@]}" -A 'curl/8.5.0' -o "$tmp_body" -w '%{http_code}' --max-time 5 "$url" 2>"${tmp_body}.err" || true)"
+    body="$(cat "$tmp_body" 2>/dev/null || true)"
+    err="$(cat "${tmp_body}.err" 2>/dev/null || true)"
+    rm -f "$tmp_body" "${tmp_body}.err"
+    echo ">>> geoip ${prov} (${url}) http=${http_code}"
+    [[ -n "$err" ]] && echo "    stderr: ${err}"
+    if [[ "$http_code" == "429" ]]; then
+        echo "    note: ${prov} returned HTTP 429 (shared VPN IP rate limit)"
+        continue
+    fi
+    if [[ "$http_code" == "200" && -n "$body" ]]; then
+        parsed="$(printf '%s' "$body" | python3 -c '
+import json, re, sys
+raw = sys.stdin.read().strip()
+if raw.startswith("{"):
+    try:
+        d = json.loads(raw)
+    except Exception:
+        sys.exit(1)
+    if d.get("success") is False or d.get("error"):
+        sys.exit(1)
+    ip = str(d.get("ip") or "").strip()
+    cc = str(d.get("country_code") or d.get("country") or "?").strip()
+    if ip:
+        print(f"{ip}|{cc}")
+        sys.exit(0)
+    sys.exit(1)
+elif re.match(r"^[0-9a-fA-F:.]{3,45}$", raw):
+    print(f"{raw}|?")
+    sys.exit(0)
+sys.exit(1)
+' 2>/dev/null || true)"
+        if [[ -n "$parsed" ]]; then
+            ip_val="${parsed%%|*}"
+            cc_val="${parsed#*|}"
+            GEO_OK=1
+            GEO_INFO="${ip_val} / ${cc_val} via ${prov}"
+            echo "    parsed: ${GEO_INFO}"
+            break
+        fi
+    fi
+done
+
+if [[ "$GEO_OK" -eq 1 ]]; then
+    echo "L7_RESULT=OK|${GEO_INFO}"
+elif [[ "$L7_204_OK" -eq 1 ]]; then
+    echo "L7_RESULT=OK_204|HTTP 204 verified (GeoIP rate-limited)"
 else
-    record_check "FAIL" "L7 HTTPS via TUN (ipinfo.io)" "FAILED (exit=${TUN_RC}) - see 02-network-audit.txt"
+    echo "L7_RESULT=FAIL|All L7 HTTPS probes failed"
+fi
+L7EOF
+}
+
+step_msg "[2/4.4] Testing L7 HTTPS via TUN (generate_204 + multi-provider GeoIP)..."
+CURL_TUN="$(run_l7_probe "")"
+append_section "$NET_FILE" "L7 HTTPS via TUN (generate_204 + multi-provider GeoIP)" "$CURL_TUN"
+TUN_RES_LINE="$(printf '%s\n' "$CURL_TUN" | grep '^L7_RESULT=' | tail -n 1 || true)"
+TUN_RES_KIND="${TUN_RES_LINE#L7_RESULT=}"; TUN_RES_KIND="${TUN_RES_KIND%%|*}"
+TUN_RES_DETAIL="${TUN_RES_LINE#*|}"
+L7_TUN_OK=0
+if [[ "$TUN_RES_KIND" == "OK" || "$TUN_RES_KIND" == "OK_204" ]]; then
+    L7_TUN_OK=1
+    record_check "PASS" "L7 HTTPS via TUN" "OK (${TUN_RES_DETAIL})"
+else
+    record_check "FAIL" "L7 HTTPS via TUN" "FAILED - see 02-network-audit.txt"
 fi
 
-step_msg "[2/4.5] Testing L7 HTTPS via internal proxy 127.0.0.1:2080 (timeout 7s)..."
-CURL_PRX="$(docker exec -u coder "$CONTAINER_ID" curl -4 -sS --proxy http://127.0.0.1:2080 --max-time 7 https://ipinfo.io/json 2>&1)" && PRX_RC=0 || PRX_RC=$?
-append_section "$NET_FILE" "L7 HTTPS via internal proxy (127.0.0.1:2080)" "exit=${PRX_RC}"$'\n'"${CURL_PRX}"
+step_msg "[2/4.5] Testing L7 HTTPS via internal proxy 127.0.0.1:2080..."
+CURL_PRX="$(run_l7_probe "http://127.0.0.1:2080")"
+append_section "$NET_FILE" "L7 HTTPS via internal proxy (127.0.0.1:2080)" "$CURL_PRX"
+PRX_RES_LINE="$(printf '%s\n' "$CURL_PRX" | grep '^L7_RESULT=' | tail -n 1 || true)"
+PRX_RES_KIND="${PRX_RES_LINE#L7_RESULT=}"; PRX_RES_KIND="${PRX_RES_KIND%%|*}"
+PRX_RES_DETAIL="${PRX_RES_LINE#*|}"
 L7_PRX_OK=0
-if [[ "$PRX_RC" -eq 0 ]] && printf '%s' "$CURL_PRX" | grep -q '"ip"'; then
+if [[ "$PRX_RES_KIND" == "OK" || "$PRX_RES_KIND" == "OK_204" ]]; then
     L7_PRX_OK=1
-    record_check "PASS" "L7 HTTPS via proxy :2080" "OK"
+    record_check "PASS" "L7 HTTPS via proxy :2080" "OK (${PRX_RES_DETAIL})"
 else
-    record_check "WARN" "L7 HTTPS via proxy :2080" "FAILED (exit=${PRX_RC})"
+    record_check "WARN" "L7 HTTPS via proxy :2080" "FAILED - see 02-network-audit.txt"
 fi
 
 step_msg "[2/4.6] Checking local loopback services (8080 / 9099 / ${OMNI_PORT})..."

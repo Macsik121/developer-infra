@@ -1,0 +1,9 @@
+# Native Linux Desktop X11 overlay (Ubuntu Desktop / X11 / XWayland)
+# Opens Chromium directly on the Linux host screen instead of noVNC (:99).
+# Usage: ./run-env.sh --mode x11 --profile lite --auto-port --detach
+services:
+  ubuntu-dev:
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix
+    environment:
+      - DISPLAY=${HOST_DISPLAY:-:0}

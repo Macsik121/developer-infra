@@ -44,14 +44,14 @@ jobs:
       - name: Run unit test suite
         run: python3 -m unittest discover -s tests -v
 
-      - name: Validate Docker Compose configs (wslg/headless x lite/full)
+      - name: Validate Docker Compose configs (wslg/headless/x11 x lite/full)
         run: |
           set -euo pipefail
           cp .env.example .env.ci
           sed -i 's/CHANGE_ME_STRONG_CODE_PASSWORD/CiTestCodePass99/' .env.ci
           sed -i 's/CHANGE_ME_STRONG_VNC_PASSWORD/CiTestVncPass99/' .env.ci
           for profile in lite full; do
-            for overlay in docker-compose.wslg.yaml docker-compose.headless.yaml; do
+            for overlay in docker-compose.wslg.yaml docker-compose.headless.yaml docker-compose.x11.yaml; do
               DEV_INFRA_PROFILE="$profile" docker compose --env-file .env.ci -f docker-compose.yaml -f "$overlay" config >/dev/null
               echo "Validated compose: profile=${profile} overlay=${overlay}"
             done

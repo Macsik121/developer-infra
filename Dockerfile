@@ -18,9 +18,9 @@
 # for both lite and full without invalidating Chromium, Node.js, code-server, or npm layers.
 # ==============================================================================
 
-# Official Canonical Ubuntu 24.04 on AWS Public ECR (multi-arch amd64/arm64, avoids Docker Hub blocks/limits).
-# Override via BASE_IMAGE in .env (e.g., dockerhub.timeweb.cloud/library/ubuntu:24.04 or ubuntu:24.04).
-ARG BASE_IMAGE=public.ecr.aws/ubuntu/ubuntu:24.04
+# Default official Ubuntu 24.04 base image (honors /etc/docker/daemon.json registry-mirrors & local cache).
+# Override via BASE_IMAGE in .env (e.g., dockerhub.timeweb.cloud/library/ubuntu:24.04 or mirror.gcr.io/library/ubuntu:24.04).
+ARG BASE_IMAGE=ubuntu:24.04
 
 # ------------------------------------------------------------------------------
 # Stage 1: base-net — Core networking, sing-box, X11/noVNC, Chromium & coder user
@@ -142,7 +142,8 @@ RUN chmod 0755 \
         /etc/sing-box/open-chromium.sh \
         /etc/sing-box/test-connection.sh \
         /etc/sing-box/setup-vpn.sh \
-    && chmod 0644 /usr/local/lib/dev-infra/bashrc-vpn-banner.sh \
+    && chmod 0644 /usr/local/lib/dev-infra/bashrc-vpn-banner.sh /usr/local/lib/dev-infra/dunstrc \
+    && install -D -m 0644 /usr/local/lib/dev-infra/dunstrc /etc/xdg/dunst/dunstrc \
     && ln -sf /usr/local/lib/dev-infra/vpn-ctl.sh /usr/local/bin/vpn-ctl \
     && ln -sf /usr/local/lib/dev-infra/start-chromium.sh /usr/local/bin/open-chromium \
     && ln -sf /usr/local/bin/start-claude /usr/local/bin/start-claude.sh \
@@ -209,7 +210,8 @@ RUN chmod 0755 \
         /etc/sing-box/open-chromium.sh \
         /etc/sing-box/test-connection.sh \
         /etc/sing-box/setup-vpn.sh \
-    && chmod 0644 /usr/local/lib/dev-infra/bashrc-vpn-banner.sh \
+    && chmod 0644 /usr/local/lib/dev-infra/bashrc-vpn-banner.sh /usr/local/lib/dev-infra/dunstrc \
+    && install -D -m 0644 /usr/local/lib/dev-infra/dunstrc /etc/xdg/dunst/dunstrc \
     && ln -sf /usr/local/lib/dev-infra/vpn-ctl.sh /usr/local/bin/vpn-ctl \
     && ln -sf /usr/local/lib/dev-infra/start-chromium.sh /usr/local/bin/open-chromium \
     && ln -sf /usr/local/bin/start-claude /usr/local/bin/start-claude.sh \

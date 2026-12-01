@@ -11,13 +11,16 @@ VPN_CTL_BIN="${VPN_CTL_BIN:-/usr/local/bin/vpn-ctl}"
 VPN_SUB_UPDATER_BIN="${VPN_SUB_UPDATER_BIN:-/usr/local/lib/dev-infra/vpn-sub-updater.py}"
 VPN_STATUS_URL="${VPN_STATUS_URL:-http://127.0.0.1:9099}"
 CHECK_INTERVAL="${VPN_WATCHDOG_INTERVAL:-5}"
-NOTIFY_COOLDOWN="${VPN_NOTIFY_COOLDOWN:-120}"
+NOTIFY_COOLDOWN="${VPN_NOTIFY_COOLDOWN:-600}"
+NOTIFY_REQUIRE_CHROMIUM="${VPN_NOTIFY_REQUIRE_CHROMIUM:-1}"
+BOOT_GRACE_SECONDS="${VPN_BOOT_GRACE_SECONDS:-35}"
 L7_CHECK_EVERY="${VPN_L7_CHECK_EVERY:-3}"
 AUTO_FAILOVER="${VPN_AUTO_FAILOVER:-1}"
 AUTO_REFRESH_COOLDOWN="${VPN_AUTO_REFRESH_COOLDOWN:-600}"
 FAIL_THRESHOLD="${VPN_FAIL_THRESHOLD:-2}"
 REFRESH_STREAK="${VPN_AUTO_REFRESH_STREAK:-12}"
 
+START_TS="$(date +%s)"
 LAST_NOTIFY_STATE=""
 LAST_NOTIFY_TS=0
 LAST_REFRESH_TS=0
@@ -42,9 +45,15 @@ send_gui_alert() {
     local title="$2"
     local body="$3"
     local urgency="${4:-critical}"
+    local expire_ms="${5:-8000}"
 
     [[ "${VPN_GUI_NOTIFICATIONS:-1}" == "1" ]] || return 0
     command -v notify-send >/dev/null 2>&1 || return 0
+
+    # Only surface GUI alert cards when Chromium is actually running
+    if [[ "$NOTIFY_REQUIRE_CHROMIUM" == "1" ]]; then
+        pgrep -f "(chromium|chrome)" >/dev/null 2>&1 || return 0
+    fi
 
     local now
     now="$(date +%s)"
@@ -57,10 +66,24 @@ send_gui_alert() {
         disp="$("$DISPLAY_DETECT_BIN" 2>/dev/null || echo ":99")"
     fi
 
-    if DISPLAY="$disp" timeout 2 notify-send -u "$urgency" "$title" "$body" >/dev/null 2>&1; then
+    if DISPLAY="$disp" timeout 2 notify-send \
+        -u "$urgency" \
+        -t "$expire_ms" \
+        -h "string:x-dunst-stack-tag:dev-infra-vpn" \
+        "$title" "$body" >/dev/null 2>&1; then
         LAST_NOTIFY_STATE="$state"
         LAST_NOTIFY_TS="$now"
     fi
+}
+
+clear_gui_alerts() {
+    [[ "${VPN_GUI_NOTIFICATIONS:-1}" == "1" ]] || return 0
+    command -v dunstctl >/dev/null 2>&1 || return 0
+    local disp=":99"
+    if [[ -x "$DISPLAY_DETECT_BIN" ]]; then
+        disp="$("$DISPLAY_DETECT_BIN" 2>/dev/null || echo ":99")"
+    fi
+    DISPLAY="$disp" timeout 1 dunstctl close-all >/dev/null 2>&1 || true
 }
 
 # Populates global probe fields: PROBE_STATUS (ok|fail|unavailable), PROBE_SEL, PROBE_AUTO, PROBE_REACHABLE, PROBE_TOTAL
@@ -119,7 +142,7 @@ attempt_self_heal() {
         if [[ -x "$VPN_CTL_BIN" ]]; then
             "$VPN_CTL_BIN" select auto-proxy >/dev/null 2>&1 || true
         fi
-        send_gui_alert "AUTO_FAILOVER" "VPN Auto-Failover" "Pinned node '${PROBE_SEL}' failed egress. Switched to auto-proxy (${PROBE_AUTO:-selecting})." "normal"
+        send_gui_alert "AUTO_FAILOVER" "VPN Auto-Failover" "Pinned node '${PROBE_SEL}' failed egress. Switched to auto-proxy (${PROBE_AUTO:-selecting})." "normal" 5000
         return 0
     fi
 
@@ -150,7 +173,7 @@ run_iteration() {
     [[ -r "${RUN_VPN_DIR}/state" ]] && cur_state="$(tr -d '[:space:]' < "${RUN_VPN_DIR}/state" 2>/dev/null || true)"
 
     if [[ "$cur_state" == "KILLSWITCH_ERROR" ]]; then
-        send_gui_alert "KILLSWITCH_ERROR" "VPN Kill-Switch Error" "Kernel iptables/xt_mark failed. Egress halted for safety." "critical"
+        send_gui_alert "KILLSWITCH_ERROR" "VPN Kill-Switch Error" "Kernel iptables/xt_mark failed. Egress halted for safety." "critical" 8000
         return 0
     fi
 
@@ -173,7 +196,10 @@ run_iteration() {
             if [[ "$PROBE_STATUS" == "ok" ]]; then
                 FAIL_STREAK=0
                 if [[ "$cur_state" == "DOWN_STRICT" || "$cur_state" == "DOWN_FALLBACK" || "$cur_state" == "DEGRADED_NO_EGRESS" ]]; then
-                    send_gui_alert "UP" "VPN Restored" "sing-tun tunnel and live proxy egress are online." "normal"
+                    send_gui_alert "UP" "VPN Restored" "sing-tun tunnel and live proxy egress are online." "normal" 4000
+                elif [[ -n "$LAST_NOTIFY_STATE" && "$LAST_NOTIFY_STATE" != "UP" ]]; then
+                    clear_gui_alerts
+                    LAST_NOTIFY_STATE="UP"
                 fi
                 write_state "UP"
             elif [[ "$PROBE_STATUS" == "fail" ]]; then
@@ -181,7 +207,7 @@ run_iteration() {
                 if (( FAIL_STREAK >= FAIL_THRESHOLD )); then
                     write_state "DEGRADED_NO_EGRESS"
                     attempt_self_heal
-                    send_gui_alert "DEGRADED_NO_EGRESS" "VPN Degraded (No Egress)" "Live egress failed on '${PROBE_SEL:-active node}' (reachable in pool: ${PROBE_REACHABLE}/${PROBE_TOTAL}). Run vpn-ctl status." "critical"
+                    send_gui_alert "DEGRADED_NO_EGRESS" "VPN Degraded (No Egress)" "Live egress failed on '${PROBE_SEL:-active node}' (reachable in pool: ${PROBE_REACHABLE}/${PROBE_TOTAL}). Run vpn-ctl status." "critical" 8000
                 fi
             else
                 # Status API temporarily unreachable (early boot or overloaded); do not mask persistent failure
@@ -198,12 +224,20 @@ run_iteration() {
     else
         L7_TICK=0
         FAIL_STREAK=0
+        # Avoid false-positive DOWN_STRICT & red alert card during initial container startup while sing-box brings up sing-tun
+        if [[ "$cur_state" == "BOOTSTRAPPING" ]]; then
+            local now_boot
+            now_boot="$(date +%s)"
+            if (( now_boot - START_TS < BOOT_GRACE_SECONDS )); then
+                return 0
+            fi
+        fi
         if [[ "$mode" == "fallback" ]]; then
             write_state "DOWN_FALLBACK"
-            send_gui_alert "DOWN_FALLBACK" "VPN Down (Fallback Mode)" "sing-tun offline. Direct unprotected egress is active." "critical"
+            send_gui_alert "DOWN_FALLBACK" "VPN Down (Fallback Mode)" "sing-tun offline. Direct unprotected egress is active." "critical" 8000
         else
             write_state "DOWN_STRICT"
-            send_gui_alert "DOWN_STRICT" "VPN Kill-Switch Active" "sing-tun offline. Outbound traffic is blocked. Use host vpn-ctl." "critical"
+            send_gui_alert "DOWN_STRICT" "VPN Kill-Switch Active" "sing-tun offline. Outbound traffic is blocked. Use host vpn-ctl." "critical" 8000
         fi
     fi
 }

@@ -80,5 +80,6 @@ else
     ARGS+=("$START_URL")
 fi
 
-# CRITICAL: Blank XDG_RUNTIME_DIR right before exec so Chromium uses X11 instead of Wayland
-XDG_RUNTIME_DIR="" exec "$CHROMIUM_BIN" "${ARGS[@]}"
+# CRITICAL: Blank XDG_RUNTIME_DIR right before exec so Chromium uses X11 instead of Wayland;
+# GSETTINGS_BACKEND=memory avoids benign dconf-WARNING spam when D-Bus session bus is disabled.
+GSETTINGS_BACKEND=memory XDG_RUNTIME_DIR="" exec "$CHROMIUM_BIN" "${ARGS[@]}"
