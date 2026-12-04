@@ -40,6 +40,8 @@ class TestDocsParity(unittest.TestCase):
         for rel in expected_files:
             self.assertTrue((ROOT / rel).exists(), f"Referenced file missing: {rel}")
             self.assertIn(rel.split("/")[-1], readme, f"File {rel} not documented in README.md")
+        self.assertIn('sudo usermod -aG docker "$USER"', readme)
+        self.assertIn("newgrp docker", readme)
 
     def test_readme_env_vars_exist_in_env_example(self):
         env_text = (ROOT / ".env.example").read_text(encoding="utf-8")

@@ -22,8 +22,16 @@ services:
     tty: true
     stop_grace_period: 20s
 
+    cap_drop:
+      - ALL
     cap_add:
       - NET_ADMIN
+      - SETUID
+      - SETGID
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - KILL
 
     devices:
       - /dev/net/tun:/dev/net/tun
@@ -63,7 +71,7 @@ services:
       - singbox-state:/var/lib/sing-box
 
     environment:
-      - CODE_SERVER_PASSWORD=${CODE_SERVER_PASSWORD:?Set CODE_SERVER_PASSWORD in .env}
+      - CODE_SERVER_PASSWORD=${CODE_SERVER_PASSWORD:-}
       - VNC_PASSWORD=${VNC_PASSWORD:?Set VNC_PASSWORD in .env}
       - VPN_SUBSCRIPTION_URL=${VPN_SUBSCRIPTION_URL:-}
       - VPN_UPDATE_INTERVAL=${VPN_UPDATE_INTERVAL:-3600}

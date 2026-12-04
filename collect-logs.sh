@@ -62,6 +62,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ ! "$LINES" =~ ^[0-9]+$ ]] || (( LINES <= 0 )); then
+    echo "ERROR: --lines must be a positive integer (got '${LINES}')." >&2
+    exit 1
+fi
+
 command -v docker >/dev/null 2>&1 || { echo "ERROR: docker CLI not found." >&2; exit 1; }
 [[ -f "$ENV_FILE" ]] || { echo "ERROR: Env file '${ENV_FILE}' not found." >&2; exit 1; }
 
@@ -170,7 +175,8 @@ for pkg in "${SELECTED[@]}"; do
         log_path="/var/log/supervisor/${pkg}.${stream}.log"
         now_str="$(date '+%Y-%m-%d %H:%M:%S')"
         content="$(docker exec -u root "$CONTAINER_ID" bash -c \
-            "if [ -f '${log_path}' ]; then if [ -s '${log_path}' ]; then tail -n ${LINES} '${log_path}'; else echo '(file exists, empty)'; fi; else echo '(file not found)'; fi" \
+            'if [ -f "$2" ]; then if [ -s "$2" ]; then tail -n "$1" "$2"; else echo "(file exists, empty)"; fi; else echo "(file not found)"; fi' \
+            _ "$LINES" "$log_path" \
             2>&1 | redact_stream || true)"
 
         {

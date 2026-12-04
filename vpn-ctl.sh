@@ -2,7 +2,7 @@
 # Host wrapper for container VPN & kill-switch management (D6, D8, Patch v2.1).
 # Usage:
 #   ./vpn-ctl.sh status | policy
-#   ./vpn-ctl.sh strict | fallback | proxy | direct | update | retest | select [number|node-tag]
+#   ./vpn-ctl.sh strict | fallback | proxy | direct | update | retest | select [number|node-tag] | restart
 #   ./vpn-ctl.sh --env-file .env.dev2 status
 set -euo pipefail
 

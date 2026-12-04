@@ -35,7 +35,3 @@ Thumbs.db
 __pycache__/
 *.pyc
 .pytest_cache/
-
-# Local release archives
-*.zip
-*.tar.gz

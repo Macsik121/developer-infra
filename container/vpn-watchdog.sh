@@ -13,11 +13,11 @@ VPN_STATUS_URL="${VPN_STATUS_URL:-http://127.0.0.1:9099}"
 CHECK_INTERVAL="${VPN_WATCHDOG_INTERVAL:-5}"
 NOTIFY_COOLDOWN="${VPN_NOTIFY_COOLDOWN:-600}"
 NOTIFY_REQUIRE_CHROMIUM="${VPN_NOTIFY_REQUIRE_CHROMIUM:-1}"
-BOOT_GRACE_SECONDS="${VPN_BOOT_GRACE_SECONDS:-35}"
+BOOT_GRACE_SECONDS="${VPN_BOOT_GRACE_SECONDS:-45}"
 L7_CHECK_EVERY="${VPN_L7_CHECK_EVERY:-3}"
 AUTO_FAILOVER="${VPN_AUTO_FAILOVER:-1}"
 AUTO_REFRESH_COOLDOWN="${VPN_AUTO_REFRESH_COOLDOWN:-600}"
-FAIL_THRESHOLD="${VPN_FAIL_THRESHOLD:-2}"
+FAIL_THRESHOLD="${VPN_FAIL_THRESHOLD:-3}"
 REFRESH_STREAK="${VPN_AUTO_REFRESH_STREAK:-12}"
 
 START_TS="$(date +%s)"
@@ -40,6 +40,12 @@ write_state() {
     fi
 }
 
+is_chromium_running() {
+    pgrep -x chromium >/dev/null 2>&1 \
+        || pgrep -x chrome >/dev/null 2>&1 \
+        || pgrep -f "/(chromium|chrome)([[:space:]]|$)" >/dev/null 2>&1
+}
+
 send_gui_alert() {
     local state="$1"
     local title="$2"
@@ -50,9 +56,10 @@ send_gui_alert() {
     [[ "${VPN_GUI_NOTIFICATIONS:-1}" == "1" ]] || return 0
     command -v notify-send >/dev/null 2>&1 || return 0
 
-    # Only surface GUI alert cards when Chromium is actually running
+    # Only surface GUI alert cards when the Chromium browser binary is actually running
+    # (never match start-chromium.sh or wait-for-tun.sh wrappers)
     if [[ "$NOTIFY_REQUIRE_CHROMIUM" == "1" ]]; then
-        pgrep -f "(chromium|chrome)" >/dev/null 2>&1 || return 0
+        is_chromium_running || return 0
     fi
 
     local now
@@ -101,7 +108,7 @@ probe_l7_status() {
     PROBE_TOTAL=0
 
     local json_out=""
-    json_out="$(curl -fsS --max-time 7 "${VPN_STATUS_URL}/api/status?refresh=1" 2>/dev/null || true)"
+    json_out="$(curl -fsS --max-time 12 "${VPN_STATUS_URL}/api/status?refresh=1" 2>/dev/null || true)"
     if [[ -z "$json_out" ]]; then
         return 0
     fi
@@ -177,6 +184,17 @@ run_iteration() {
         return 0
     fi
 
+    # Avoid racing with an in-progress clean server switch / restart from vpn-ctl
+    if [[ -r "${RUN_VPN_DIR}/switching" ]]; then
+        local sw_ts now_sw
+        sw_ts="$(tr -d '[:space:]' < "${RUN_VPN_DIR}/switching" 2>/dev/null || echo 0)"
+        now_sw="$(date +%s)"
+        if [[ "$sw_ts" =~ ^[0-9]+$ ]] && (( now_sw - sw_ts < 30 )); then
+            FAIL_STREAK=0
+            return 0
+        fi
+    fi
+
     if [[ "$mode" == "direct" ]]; then
         FAIL_STREAK=0
         write_state "DIRECT"
@@ -207,7 +225,11 @@ run_iteration() {
                 if (( FAIL_STREAK >= FAIL_THRESHOLD )); then
                     write_state "DEGRADED_NO_EGRESS"
                     attempt_self_heal
-                    send_gui_alert "DEGRADED_NO_EGRESS" "VPN Degraded (No Egress)" "Live egress failed on '${PROBE_SEL:-active node}' (reachable in pool: ${PROBE_REACHABLE}/${PROBE_TOTAL}). Run vpn-ctl status." "critical" 8000
+                    local now_deg
+                    now_deg="$(date +%s)"
+                    if (( now_deg - START_TS >= BOOT_GRACE_SECONDS )); then
+                        send_gui_alert "DEGRADED_NO_EGRESS" "VPN Degraded (No Egress)" "Live egress failed on '${PROBE_SEL:-active node}' (reachable in pool: ${PROBE_REACHABLE}/${PROBE_TOTAL}). Run vpn-ctl status." "critical" 8000
+                    fi
                 fi
             else
                 # Status API temporarily unreachable (early boot or overloaded); do not mask persistent failure

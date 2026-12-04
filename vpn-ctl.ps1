@@ -14,12 +14,13 @@
     .\vpn-ctl.ps1 select
     .\vpn-ctl.ps1 select 2
     .\vpn-ctl.ps1 select "NL-Reality-1"
+    .\vpn-ctl.ps1 restart
 #>
 
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("status", "policy", "strict", "fallback", "proxy", "direct", "update", "retest", "select", "help")]
+    [ValidateSet("status", "policy", "strict", "fallback", "proxy", "direct", "update", "retest", "select", "restart", "help")]
     [string]$Action = "status",
 
     [Parameter(Position = 1)]

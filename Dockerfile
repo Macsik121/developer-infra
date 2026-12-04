@@ -33,7 +33,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 ARG TARGETARCH=amd64
 ARG SING_BOX_VERSION=1.12.8
 ARG SING_BOX_SHA256_AMD64=b41d9ae438a4367e5fd5c4aa36fe040d0c1bfe5f91f96a072eef31f61d46670c
-ARG SING_BOX_SHA256_ARM64=
+ARG SING_BOX_SHA256_ARM64=67191d65fbabf2510a1becf865315f7592dd13dfeb07ad990dcb8455975167f5
 ARG APT_MIRROR=
 
 # Optional APT mirror rewrite for Ubuntu 24.04 (DEB822 ubuntu.sources + legacy sources.list)
@@ -68,14 +68,10 @@ RUN set -eux; \
     EXPECTED_SHA=""; \
     if [ "$ARCH" = "amd64" ]; then \
         EXPECTED_SHA="${SING_BOX_SHA256_AMD64}"; \
-    elif [ -n "${SING_BOX_SHA256_ARM64}" ]; then \
+    elif [ "$ARCH" = "arm64" ]; then \
         EXPECTED_SHA="${SING_BOX_SHA256_ARM64}"; \
-    else \
-        EXPECTED_SHA="$(curl -fsSL "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v${SING_BOX_VERSION}" \
-            | jq -r --arg name "$TARBALL" '.assets[] | select(.name == $name) | .digest // empty' \
-            | sed 's/^sha256://')"; \
     fi; \
-    test -n "$EXPECTED_SHA" || { echo "Missing SHA256 checksum for ${TARBALL}" >&2; exit 1; }; \
+    test -n "$EXPECTED_SHA" || { echo "Missing pinned SHA256 checksum for ${TARBALL}" >&2; exit 1; }; \
     echo "${EXPECTED_SHA}  /tmp/${TARBALL}" | sha256sum -c -; \
     tar -xzf "/tmp/${TARBALL}" -C /tmp; \
     install -m 0755 "/tmp/sing-box-${SING_BOX_VERSION}-linux-${ARCH}/sing-box" /usr/local/bin/sing-box; \
@@ -88,8 +84,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends software-proper
     && apt-get update && apt-get install -y --no-install-recommends chromium \
     && rm -rf /var/lib/apt/lists/*
 
-# 4. Unprivileged developer user — NO sudo / NOPASSWD:ALL (D8)
-RUN useradd -m -s /bin/bash coder
+# 4. Unprivileged developer & service users — NO sudo / NOPASSWD:ALL (D8)
+#    - coder     : browser, IDE, terminal & AI tools
+#    - vnc       : Xvfb, x11vnc & noVNC (no root, no CAP_NET_ADMIN)
+#    - vpnstatus : read-only loopback status dashboard on 127.0.0.1:9099
+RUN useradd -m -s /bin/bash coder \
+    && useradd -r -s /usr/sbin/nologin -d /nonexistent vnc \
+    && useradd -r -s /usr/sbin/nologin -d /nonexistent vpnstatus
 
 # 5. Prepare directories with least-privilege permissions (D3, D8)
 RUN mkdir -p \
@@ -105,6 +106,7 @@ RUN mkdir -p \
         /var/log/supervisor \
         /usr/local/lib/dev-infra \
     && chown -R coder:coder /home/coder \
+    && chown root:vpnstatus /var/log/supervisor \
     && chmod 700 /var/lib/sing-box /home/coder/.xdg /home/coder/.claude \
     && chmod 750 /var/log/supervisor
 
@@ -142,14 +144,15 @@ RUN chmod 0755 \
         /etc/sing-box/open-chromium.sh \
         /etc/sing-box/test-connection.sh \
         /etc/sing-box/setup-vpn.sh \
-    && chmod 0644 /usr/local/lib/dev-infra/bashrc-vpn-banner.sh /usr/local/lib/dev-infra/dunstrc \
+    && chmod 0644 /usr/local/lib/dev-infra/bashrc-vpn-banner.sh /usr/local/lib/dev-infra/dunstrc /usr/local/lib/dev-infra/chromium-policy.json \
     && install -D -m 0644 /usr/local/lib/dev-infra/dunstrc /etc/xdg/dunst/dunstrc \
+    && install -D -m 0644 /usr/local/lib/dev-infra/chromium-policy.json /etc/chromium/policies/managed/dev-infra-policy.json \
     && ln -sf /usr/local/lib/dev-infra/vpn-ctl.sh /usr/local/bin/vpn-ctl \
     && ln -sf /usr/local/lib/dev-infra/start-chromium.sh /usr/local/bin/open-chromium \
     && ln -sf /usr/local/bin/start-claude /usr/local/bin/start-claude.sh \
     && printf '\n# developer-infra VPN status banner\n[ -r /usr/local/lib/dev-infra/bashrc-vpn-banner.sh ] && . /usr/local/lib/dev-infra/bashrc-vpn-banner.sh\n' >> /etc/bash.bashrc
 
-EXPOSE 8080 6080 20128
+EXPOSE 6080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
     CMD /bin/bash -c 'curl -fsS --max-time 3 http://127.0.0.1:9099/healthz >/dev/null && (! command -v code-server >/dev/null 2>&1 || curl -fsS --max-time 3 http://127.0.0.1:8080/healthz >/dev/null) && (ip link show sing-tun >/dev/null 2>&1 || grep -Eq "^(direct|proxy)$" /run/vpn/mode 2>/dev/null)'
@@ -210,8 +213,9 @@ RUN chmod 0755 \
         /etc/sing-box/open-chromium.sh \
         /etc/sing-box/test-connection.sh \
         /etc/sing-box/setup-vpn.sh \
-    && chmod 0644 /usr/local/lib/dev-infra/bashrc-vpn-banner.sh /usr/local/lib/dev-infra/dunstrc \
+    && chmod 0644 /usr/local/lib/dev-infra/bashrc-vpn-banner.sh /usr/local/lib/dev-infra/dunstrc /usr/local/lib/dev-infra/chromium-policy.json \
     && install -D -m 0644 /usr/local/lib/dev-infra/dunstrc /etc/xdg/dunst/dunstrc \
+    && install -D -m 0644 /usr/local/lib/dev-infra/chromium-policy.json /etc/chromium/policies/managed/dev-infra-policy.json \
     && ln -sf /usr/local/lib/dev-infra/vpn-ctl.sh /usr/local/bin/vpn-ctl \
     && ln -sf /usr/local/lib/dev-infra/start-chromium.sh /usr/local/bin/open-chromium \
     && ln -sf /usr/local/bin/start-claude /usr/local/bin/start-claude.sh \

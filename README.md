@@ -11,14 +11,13 @@
 
 ## 1. Требования
 
-- **Docker Engine + Docker Compose v2** (`docker compose version`). 
-You can satisfy this requirement and install it through running:
-```bash
-sudo chmod +x setup-docker.sh
-sudo ./setup-docker.sh
-```
+- **Docker Engine + Docker Compose v2** (`docker compose version`).
 - **Windows:** Docker Desktop (WSL2 backend для нативного окна WSLg; либо Hyper-V backend в режиме `headless`).
-- **Linux Desktop / Remote Server:** Docker Engine с доступом к `/dev/net/tun` и `NET_ADMIN`.
+- **Linux Desktop / Remote Server:** Docker Engine с доступом к `/dev/net/tun` и `NET_ADMIN`. Чтобы запускать `docker` без `sudo`, однократно добавьте пользователя в группу `docker`:
+  ```bash
+  sudo usermod -aG docker "$USER"
+  newgrp docker
+  ```
 
 ---
 
@@ -86,11 +85,15 @@ Get-ChildItem -Filter *.ps1 | Unblock-File
 
 #### Linux Desktop / Удалённый Linux-сервер (noVNC или нативное окно X11)
 ```bash
+# Если Docker требует sudo, сначала добавьте текущего пользователя в группу docker:
+sudo usermod -aG docker "$USER"
+newgrp docker
+
 chmod +x run-env.sh vpn-ctl.sh diag-env.sh collect-logs.sh scripts/smoke-test.sh
 ./run-env.sh --check-ports
-# По умолчанию (изолированный noVNC на http://127.0.0.1:6901/vnc.html — подходит для серверов и SSH):
+# По умолчанию (изолированный noVNC на http://127.0.0.1:6901/vnc.html — подходит для серверов, VM и SSH):
 ./run-env.sh --profile lite --auto-port --detach
-# Или с нативным окном Chromium прямо на рабочем столе Ubuntu/Linux Desktop (X11):
+# Или с нативным окном Chromium прямо на рабочем столе Ubuntu/Linux Desktop (X11; noVNC :6901 при этом отключён):
 ./run-env.sh --mode x11 --profile lite --auto-port --detach
 ./diag-env.sh
 ./run-env.sh --profile full --auto-port
@@ -132,7 +135,8 @@ ssh -L 8080:127.0.0.1:8080 -L 6901:127.0.0.1:6901 -L 20128:127.0.0.1:20128 user@
 | Прямой выход через сеть/VPN хоста | `.\vpn-ctl.ps1 direct` | `./vpn-ctl.sh direct` |
 | Принудительно обновить подписку + pre-probe | `.\vpn-ctl.ps1 update` | `./vpn-ctl.sh update` |
 | Замерить задержку всех нод (`urltest`) | `.\vpn-ctl.ps1 retest` | `./vpn-ctl.sh retest` |
-| Нумерованный список нод / выбор по номеру | `.\vpn-ctl.ps1 select` / `.\vpn-ctl.ps1 select 2` | `./vpn-ctl.sh select` / `./vpn-ctl.sh select 2` |
+| Список нод / чистое переключение с перезапуском и проверкой IP | `.\vpn-ctl.ps1 select` / `.\vpn-ctl.ps1 select 2` | `./vpn-ctl.sh select` / `./vpn-ctl.sh select 2` |
+| Чистый перезапуск `sing-box` (сброс `cache.db` и соединений) | `.\vpn-ctl.ps1 restart` | `./vpn-ctl.sh restart` |
 
 > **Политика доменов для AI-агента (`VPN_AGENT_POLICY`, opt-in):**
 > - По умолчанию `VPN_AGENT_POLICY=open` — обычный безлимитный выход через VPN.
@@ -147,19 +151,42 @@ ssh -L 8080:127.0.0.1:8080 -L 6901:127.0.0.1:6901 -L 20128:127.0.0.1:20128 user@
 
 ## 5. Шпаргалка по ежедневной работе (Day-2 Operations)
 
-*Note:* Real container name is : devbox-main-ubuntu-dev-1
-
 | Задача | Команда на хосте |
 | :--- | :--- |
-| Find the `docker exec` commands | `cat README.md | grep exec`  |
-| Find the commands to deploy a container to the machine | `cat READEM.md | grep run-env.` |
-| Зайти в работающий контейнер как `coder` | `docker compose exec -it -u coder -w /home/coder/workspace devbox-main-ubuntu-dev-1 bash` |
-| Зайти в контейнер с правами `root` *(пароль не нужен — `sudo` удалён для `coder`)* | `docker compose exec -it -u root devebox-main-ubuntu-dev-1 bash` |
+| Зайти в работающий контейнер как `coder` | `docker compose exec -it -u coder -w /home/coder/workspace ubuntu-dev bash` |
+| Зайти в контейнер с правами `root` *(пароль не нужен — `sudo` удалён для `coder`)* | `docker compose exec -it -u root ubuntu-dev bash` |
 | Посмотреть состояние всех сервисов `supervisord` | `docker compose exec -u root ubuntu-dev supervisorctl status` |
 | Открыть Chromium повторно после закрытия | `docker compose exec -u coder ubuntu-dev open-chromium` *(или `open-chromium --proxy`)* |
 | Посмотреть логи `sing-box` / updater / watchdog | `docker compose exec -u root ubuntu-dev tail -n 50 /var/log/supervisor/sing-box.err.log` |
 | Логи подписки и TCP pre-probe | `docker compose exec -u root ubuntu-dev tail -n 50 /var/log/supervisor/vpn-sub-updater.out.log` |
+| Скопировать файл из `Downloads` Chromium на хост | `docker compose cp ubuntu-dev:/home/coder/Downloads/<file> ./` |
 | Остановить контейнер *(volumes сохраняются)* | `docker compose down` |
+
+### Перенос файлов, скачанных в Chromium, на хост
+
+Между контейнером и хостом уже смонтирована общая папка (`WORKSPACE_DIR`, по умолчанию `./workspace` на хосте ↔ `/home/coder/workspace` внутри контейнера). Сам Chromium по умолчанию сохраняет загрузки локально в `/home/coder/Downloads` внутри контейнера. Перенести их на хост можно тремя способами:
+
+1. **Явно скопировать с хоста через `docker compose cp` (самый безопасный вариант):**
+   ```bash
+   # Один файл (Linux/macOS Bash или Windows PowerShell):
+   docker compose cp ubuntu-dev:/home/coder/Downloads/example.pdf ./
+
+   # Всю папку Downloads целиком:
+   docker compose cp ubuntu-dev:/home/coder/Downloads/. ./host-downloads/
+   ```
+   *(Если используется отдельный `.env`, добавьте `--env-file .env.dev2` сразу после `docker compose`.)*
+
+2. **Переместить внутри контейнера в общую папку `/home/coder/workspace`:**
+   ```bash
+   mkdir -p /home/coder/workspace/downloads
+   mv /home/coder/Downloads/* /home/coder/workspace/downloads/
+   ```
+   Файлы сразу появятся на хосте в `./workspace/downloads/` (или в каталоге, указанном в `WORKSPACE_DIR`).
+
+3. **Сохранять прямо из Chromium в общую папку:**
+   Откройте в Chromium **Settings → Downloads → Location → Change** и выберите `/home/coder/workspace/downloads` (либо включите **«Ask where to save each file before downloading»**, чтобы сохранять в `/home/coder/workspace` только доверенные файлы).
+
+> **Заметка по безопасности:** дефолтное сохранение в контейнерный `/home/coder/Downloads` с выборочным копированием через `docker compose cp` (или «Ask where to save») не даёт случайным/вредоносным загрузкам автоматически попадать на файловую систему хоста.
 
 ---
 
@@ -270,10 +297,11 @@ docker run --rm --entrypoint python3 -v "$($PWD.Path):/repo:ro" -w /repo ghcr.io
 - **Конфликт портов / `WSAEACCES` на Windows (`bind: An attempt was made to access a socket in a way forbidden`):**
   - Запустите `.\run-env.ps1 -CheckPorts`, чтобы увидеть точную причину (процесс, другой контейнер `developer-infra` или `WinNAT excludedportrange`), и запускайте через `.\run-env.ps1 -AutoPort`.
 - **Ошибка `KILLSWITCH_ERROR` в статусе:** ядро хоста не поддерживает `xt_mark`. Обновите ядро WSL2 (`wsl --update`) или временно переключитесь на `direct`.
-- **Чёрный экран в noVNC или окно Chromium не открывается на Ubuntu Desktop:**
-  - По умолчанию `run-env.sh` запускает изолированный режим `headless` (`docker-compose.headless.yaml`, `DISPLAY=:99`, доступ через `http://127.0.0.1:6901/vnc.html`). Чтобы окно Chromium открывалось **нативно на экране Ubuntu/Linux Desktop** (как WSLg на Windows), используйте `./run-env.sh --mode x11 --profile lite --auto-port --detach` (`docker-compose.x11.yaml`, автоматически пробрасывает `DISPLAY` и выполняет `xhost +local:`).
+- **Чёрный экран в noVNC, `localhost:6901` не отвечает, или окно Chromium не появляется на Ubuntu Desktop:**
+  - В режиме `--mode headless` (дефолт `run-env.sh`) работает изолированный noVNC на `http://127.0.0.1:6901/vnc.html` (`DISPLAY=:99`).
+  - В режиме `--mode x11` (`docker-compose.x11.yaml`, использует `ipc: host` для X11 MIT-SHM и автоматический `--disable-gpu` без `/dev/dri`) сервисы `xvfb`/`fluxbox`/`x11vnc`/`novnc` **намеренно завершаются со статусом `EXITED`**, поэтому порт `6901` не слушается — Chromium рисует нативное окно напрямую на рабочем столе хоста (как WSLg на Windows).
+  - Если нужно вернуться к браузеру через `http://127.0.0.1:6901/vnc.html`, просто запустите `./run-env.sh --mode headless --profile lite --auto-port --detach`.
   - Для Windows WSL2 используется `docker-compose.wslg.yaml` (дефолт `run-env.ps1`), а для Hyper-V — `-Mode headless`.
-  - В режимах нативного X11 (`wslg` / `x11`) сервисы `xvfb`/`fluxbox`/`x11vnc`/`novnc` намеренно завершаются со статусом `EXITED` (это норма, не ошибка).
   - Если Chromium грузит CPU под WSLg, задайте `CHROMIUM_DISABLE_GPU=1` в `.env`.
 - **`curl ipinfo.io/json` возвращает `429 Rate limit hit` или `whatismyipaddress.com` блокирует запрос (при живом VPN):**
   - Общие выходные IP VPN-провайдеров часто попадают под лимиты `ipinfo.io` (`HTTP 429`) и антибот-фильтры Cloudflare. Для ручной проверки IP из терминала используйте `curl https://api.ip.sb/geoip` или `curl https://ifconfig.me/ip` (а `vpn-ctl status` и `diag-env` проверяют выход автоматически через `generate_204` + цепочку провайдеров).

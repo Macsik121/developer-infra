@@ -29,11 +29,16 @@ is_weak_password() {
     return 1
 }
 
+IS_LITE=0
+if [[ "${DEV_INFRA_PROFILE:-full}" == "lite" ]]; then
+    IS_LITE=1
+fi
+
 # 1. Validate mandatory passwords (D9)
 CODE_PW="${CODE_SERVER_PASSWORD:-}"
 VNC_PW="${VNC_PASSWORD:-}"
 
-if is_weak_password "$CODE_PW"; then
+if [[ "$IS_LITE" -eq 0 ]] && is_weak_password "$CODE_PW"; then
     echo "[entrypoint] FATAL: CODE_SERVER_PASSWORD is missing, too short (<6 chars), or uses a forbidden placeholder." >&2
     echo "[entrypoint] Set a strong CODE_SERVER_PASSWORD in .env and restart." >&2
     exit 1
@@ -50,6 +55,13 @@ mkdir -p "${RUN_DIR}/vpn" "${RUN_DIR}/vnc" "$SINGBOX_STATE_DIR" "$SUPERVISOR_LOG
 chmod 755 "${RUN_DIR}/vpn"
 chmod 700 "${RUN_DIR}/vnc" "$SINGBOX_STATE_DIR"
 chmod 750 "$SUPERVISOR_LOG_DIR"
+if [[ "${DEV_INFRA_SKIP_CHOWN:-0}" != "1" ]]; then
+    mkdir -p /tmp/.X11-unix 2>/dev/null || true
+    chmod 1777 /tmp/.X11-unix 2>/dev/null || true
+    if getent group vpnstatus >/dev/null 2>&1; then
+        chgrp vpnstatus "$SUPERVISOR_LOG_DIR" 2>/dev/null || true
+    fi
+fi
 
 mkdir -p \
     "${HOME_DIR}/workspace" \
@@ -73,6 +85,11 @@ fi
 
 if [[ ! -s "${RUN_DIR}/vpn/clash_secret" ]]; then
     python3 -c 'import secrets; print(secrets.token_hex(24))' > "${RUN_DIR}/vpn/clash_secret"
+fi
+if [[ "${DEV_INFRA_SKIP_CHOWN:-0}" != "1" ]] && getent group vpnstatus >/dev/null 2>&1; then
+    chown root:vpnstatus "${RUN_DIR}/vpn/clash_secret"
+    chmod 640 "${RUN_DIR}/vpn/clash_secret"
+else
     chmod 600 "${RUN_DIR}/vpn/clash_secret"
 fi
 
@@ -95,20 +112,29 @@ if [[ "${DEV_INFRA_SKIP_RESOLV_BACKUP:-0}" != "1" ]] && [[ -r /etc/resolv.conf ]
     chmod 644 "${RUN_DIR}/vpn/resolv.conf.orig" 2>/dev/null || true
 fi
 
-# 4. Stage VNC password file via x11vnc -storepasswd (invisible in ps aux, D9)
+# 4. Stage VNC password file via x11vnc -storepasswd (owned by unprivileged vnc user, invisible to coder, D9)
 "$X11VNC_BIN" -storepasswd "$VNC_PW" "${RUN_DIR}/vnc/passwd" >/dev/null
 chmod 600 "${RUN_DIR}/vnc/passwd"
+if [[ "${DEV_INFRA_SKIP_CHOWN:-0}" != "1" ]] && id vnc >/dev/null 2>&1; then
+    chown -R vnc:vnc "${RUN_DIR}/vnc"
+    chmod 700 "${RUN_DIR}/vnc"
+    chmod 600 "${RUN_DIR}/vnc/passwd"
+fi
 
-# 5. Stage code-server config file (no PASSWORD env exposed to processes, D8/D9)
-# Escape single quotes for YAML single-quoted scalar
-ESCAPED_CODE_PW="${CODE_PW//\'/\'\'}"
-cat > "${HOME_DIR}/.config/code-server/config.yaml" <<EOF
+# 5. Stage code-server config file only in full profile (never store unused plaintext passwords in lite, D8/D9)
+if [[ "$IS_LITE" -eq 1 ]]; then
+    rm -f "${HOME_DIR}/.config/code-server/config.yaml"
+else
+    # Escape single quotes for YAML single-quoted scalar
+    ESCAPED_CODE_PW="${CODE_PW//\'/\'\'}"
+    cat > "${HOME_DIR}/.config/code-server/config.yaml" <<EOF
 bind-addr: 0.0.0.0:8080
 auth: password
 password: '${ESCAPED_CODE_PW}'
 cert: false
 EOF
-chmod 600 "${HOME_DIR}/.config/code-server/config.yaml"
+    chmod 600 "${HOME_DIR}/.config/code-server/config.yaml"
+fi
 umask 022
 
 # Ensure coder owns its home subdirectories (skip in unprivileged unit test mode)
@@ -140,6 +166,9 @@ fi
 
 # 8. CRITICAL (D8): Purge secrets from environment before exec'ing supervisord
 unset VPN_SUBSCRIPTION_URL VNC_PASSWORD CODE_SERVER_PASSWORD PASSWORD CODE_PW VNC_PW ESCAPED_CODE_PW
+if [[ "$IS_LITE" -eq 1 ]]; then
+    unset ANTHROPIC_AUTH_TOKEN
+fi
 
 # 9. Hand off PID 1 to supervisord (or test command)
 # shellcheck disable=SC2086

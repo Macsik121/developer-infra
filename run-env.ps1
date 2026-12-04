@@ -27,6 +27,7 @@ param(
     [switch]$NoBuild,
     [switch]$CheckPorts,
     [switch]$AutoPort,
+    [switch]$AllowLan,
     [Alias("h")]
     [switch]$Help
 )
@@ -44,6 +45,7 @@ Options:
   -EnvFile <path>          Path to .env file (default: .env)
   -CheckPorts              Inspect host port availability / owners & host VPN status, then exit
   -AutoPort                Automatically increment (+1) conflicting host ports until free
+  -AllowLan                Explicitly permit non-loopback BIND_HOST (e.g. 0.0.0.0); blocked by default
   -Detach                  Start container without attaching an interactive shell
   -LocalBuild              Force local Docker BuildKit build (--build) instead of pulling pre-built GHCR image
   -NoBuild                 Skip registry pull and --build (start already-cached image)
@@ -97,19 +99,9 @@ function Test-WeakPassword([string]$Value) {
     return $false
 }
 
-if (-not $CheckPorts) {
-    if (Test-WeakPassword $envMap["CODE_SERVER_PASSWORD"]) {
-        Write-Error "Set a strong CODE_SERVER_PASSWORD (>=6 chars, no CHANGE_ME) in $EnvFile."
-        exit 1
-    }
-    if (Test-WeakPassword $envMap["VNC_PASSWORD"]) {
-        Write-Error "Set a strong VNC_PASSWORD (>=6 chars, no CHANGE_ME) in $EnvFile."
-        exit 1
-    }
-}
-
 $projectName = if ($envMap["COMPOSE_PROJECT_NAME"]) { $envMap["COMPOSE_PROJECT_NAME"] } else { "devbox-main" }
 $bindHost = if ($envMap["BIND_HOST"]) { $envMap["BIND_HOST"] } else { "127.0.0.1" }
+$allowLanEnabled = $AllowLan -or ($envMap["ALLOW_LAN_BIND"] -eq "1") -or ($env:ALLOW_LAN_BIND -eq "1")
 $testBindAddr = if ($bindHost -eq "0.0.0.0" -or $bindHost -eq "::") { "127.0.0.1" } else { $bindHost }
 $codePort = 8080
 if ($envMap["CODE_SERVER_PORT"]) { $codePort = [int]$envMap["CODE_SERVER_PORT"] }
@@ -127,6 +119,28 @@ if ([string]::IsNullOrWhiteSpace($buildProfile)) {
 if ($buildProfile -notin @("lite", "full")) {
     Write-Error "Invalid DEV_INFRA_PROFILE '$buildProfile'. Expected 'lite' or 'full'."
     exit 1
+}
+
+if ($bindHost.ToLowerInvariant() -notin @("127.0.0.1", "localhost", "::1")) {
+    if (-not $allowLanEnabled) {
+        Write-Error "Refusing non-loopback BIND_HOST='$bindHost' (noVNC is unencrypted HTTP/WebSocket with 8-char VNC auth). Keep BIND_HOST=127.0.0.1 in $EnvFile, or explicitly pass -AllowLan (or set ALLOW_LAN_BIND=1)."
+        exit 1
+    }
+    Write-Host "[SECURITY WARNING] Non-loopback BIND_HOST='$bindHost' enabled via -AllowLan / ALLOW_LAN_BIND=1." -ForegroundColor Yellow
+    Write-Host "                   Front exposed ports with TLS / SSH tunnel / WireGuard; do not expose raw noVNC on untrusted networks." -ForegroundColor DarkYellow
+}
+
+if (-not $CheckPorts) {
+    if ($buildProfile -ne "lite") {
+        if (Test-WeakPassword $envMap["CODE_SERVER_PASSWORD"]) {
+            Write-Error "Set a strong CODE_SERVER_PASSWORD (>=6 chars, no CHANGE_ME) in $EnvFile."
+            exit 1
+        }
+    }
+    if (Test-WeakPassword $envMap["VNC_PASSWORD"]) {
+        Write-Error "Set a strong VNC_PASSWORD (>=6 chars, no CHANGE_ME) in $EnvFile."
+        exit 1
+    }
 }
 
 # 3. Host VPN / TUN detection (non-blocking advisory)
@@ -216,11 +230,17 @@ function Get-PortOwner([int]$Port, [string]$ErrText, [int]$ErrCode, [string]$Cur
 
 $managed = @(Get-ManagedContainers)
 $chosenPorts = New-Object 'System.Collections.Generic.HashSet[int]'
-$portSpecs = @(
-    @{ Service = "code-server"; EnvKey = "CODE_SERVER_PORT"; Port = $codePort },
-    @{ Service = "noVNC";       EnvKey = "NOVNC_PORT";       Port = $novncPort },
-    @{ Service = "OmniRoute";   EnvKey = "OMNIROUTE_PORT";   Port = $omniPort }
-)
+if ($buildProfile -eq "lite") {
+    $portSpecs = @(
+        @{ Service = "noVNC"; EnvKey = "NOVNC_PORT"; Port = $novncPort }
+    )
+} else {
+    $portSpecs = @(
+        @{ Service = "code-server"; EnvKey = "CODE_SERVER_PORT"; Port = $codePort },
+        @{ Service = "noVNC";       EnvKey = "NOVNC_PORT";       Port = $novncPort },
+        @{ Service = "OmniRoute";   EnvKey = "OMNIROUTE_PORT";   Port = $omniPort }
+    )
+}
 
 $hasConflict = $false
 $resolvedMap = @{}
@@ -291,20 +311,40 @@ if ($hasConflict) {
     exit 1
 }
 
-$codePort = $resolvedMap["CODE_SERVER_PORT"]
-$novncPort = $resolvedMap["NOVNC_PORT"]
-$omniPort = $resolvedMap["OMNIROUTE_PORT"]
+if ($resolvedMap.ContainsKey("CODE_SERVER_PORT")) { $codePort = $resolvedMap["CODE_SERVER_PORT"] }
+if ($resolvedMap.ContainsKey("NOVNC_PORT")) { $novncPort = $resolvedMap["NOVNC_PORT"] }
+if ($resolvedMap.ContainsKey("OMNIROUTE_PORT")) { $omniPort = $resolvedMap["OMNIROUTE_PORT"] }
 
 if (-not (Test-Path -LiteralPath $workspaceDir)) {
     New-Item -ItemType Directory -Path $workspaceDir -Force | Out-Null
 }
 
 $overlay = if ($Mode -eq "wslg") { "docker-compose.wslg.yaml" } else { "docker-compose.headless.yaml" }
-$composeArgs = @("compose", "--env-file", $EnvFile, "-f", "docker-compose.yaml", "-f", $overlay)
+$composeArgs = @("compose", "--env-file", $EnvFile, "-f", "docker-compose.yaml")
+if ($buildProfile -eq "lite") {
+    $composeArgs += @("-f", "docker-compose.lite.yaml")
+}
+$composeArgs += @("-f", $overlay)
 
 [Environment]::SetEnvironmentVariable("DEV_INFRA_PROFILE", $buildProfile, "Process")
 [Environment]::SetEnvironmentVariable("DOCKER_BUILDKIT", "1", "Process")
 [Environment]::SetEnvironmentVariable("COMPOSE_DOCKER_CLI_BUILD", "1", "Process")
+
+# 4b. CPU limit preflight: clamp CPUS to Docker daemon NCPU so hosts/VMs with <6 CPUs never fail startup
+$desiredCpusRaw = if ($env:CPUS) { $env:CPUS } elseif ($envMap["CPUS"]) { $envMap["CPUS"] } else { "6" }
+$dockerNcpuRaw = (& docker info --format '{{.NCPU}}' 2>$null | Select-Object -First 1)
+$dockerNcpu = 0
+$desiredCpus = 0.0
+if (
+    $dockerNcpuRaw -and
+    [int]::TryParse($dockerNcpuRaw.Trim(), [ref]$dockerNcpu) -and
+    $dockerNcpu -gt 0 -and
+    [double]::TryParse($desiredCpusRaw.Trim(), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$desiredCpus) -and
+    $desiredCpus -gt $dockerNcpu
+) {
+    [Environment]::SetEnvironmentVariable("CPUS", "$dockerNcpu", "Process")
+    Write-Host ("[run-env] Notice: Configured CPUS={0} exceeds Docker daemon limit ({1} CPUs available) -> auto-clamped CPUS={1} for this run." -f $desiredCpusRaw.Trim(), $dockerNcpu) -ForegroundColor Yellow
+}
 
 if ($LocalBuild) {
     Write-Host "[run-env] Starting developer-infra (mode=$Mode, profile=$buildProfile, source=local-build, env=$EnvFile)..." -ForegroundColor Cyan

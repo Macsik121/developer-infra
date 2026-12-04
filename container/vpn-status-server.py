@@ -34,6 +34,8 @@ _EGRESS_CACHE: Dict[str, Any] = {
     "ts": 0.0,
     "geoip_ts": 0.0,
     "node": "",
+    "sb_pid": "",
+    "mode": "",
     "data": None,
 }
 EGRESS_CACHE_TTL = 15.0
@@ -67,12 +69,19 @@ def is_tun_up() -> bool:
         return False
 
 
-def is_singbox_running() -> bool:
+def get_singbox_pid() -> str:
     try:
-        res = subprocess.run(["pgrep", "-x", "sing-box"], capture_output=True, timeout=2)
-        return res.returncode == 0
+        res = subprocess.run(["pgrep", "-x", "sing-box"], capture_output=True, text=True, timeout=2)
+        if res.returncode == 0:
+            lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+            return lines[0] if lines else ""
+        return ""
     except Exception:
-        return False
+        return ""
+
+
+def is_singbox_running() -> bool:
+    return bool(get_singbox_pid())
 
 
 def query_clash_proxies() -> Dict[str, Any]:
@@ -162,7 +171,7 @@ def _http_get_text(url: str, timeout: float = 3.0) -> Tuple[bool, str, str]:
                     "-4",
                     "-fsS",
                     "--max-time",
-                    str(int(timeout)),
+                    f"{max(1.0, float(timeout)):.1f}",
                     "-H",
                     "User-Agent: developer-infra-status/2.2",
                     "-H",
@@ -206,7 +215,7 @@ def _probe_http_204(timeout: float = 3.0) -> Tuple[bool, str]:
                         "-4",
                         "-sS",
                         "--max-time",
-                        str(int(timeout)),
+                        f"{max(1.0, float(timeout)):.1f}",
                         "-o",
                         "/dev/null",
                         "-w",
@@ -250,7 +259,7 @@ def _probe_egress_once() -> Dict[str, Any]:
     """
     result: Dict[str, Any] = {"ok": False, "ip": "", "country": "", "org": "", "error": ""}
 
-    l7_ok, l7_err = _probe_http_204(timeout=2.5)
+    l7_ok, l7_err = _probe_http_204(timeout=4.0)
     if not l7_ok:
         result["error"] = l7_err or "no egress"
         return result
@@ -286,27 +295,39 @@ def _probe_egress_once() -> Dict[str, Any]:
     return result
 
 
-def probe_egress(force: bool = False, active_node: str = "") -> Dict[str, Any]:
+def probe_egress(
+    force: bool = False,
+    active_node: str = "",
+    bust_geoip: bool = False,
+    sb_pid: str = "",
+    mode: str = "",
+) -> Dict[str, Any]:
     now = time.monotonic()
     with _EGRESS_LOCK:
         cached = _EGRESS_CACHE["data"]
         cached_ts = _EGRESS_CACHE["ts"]
         geoip_ts = _EGRESS_CACHE["geoip_ts"]
         cached_node = _EGRESS_CACHE["node"]
+        cached_pid = _EGRESS_CACHE.get("sb_pid", "")
+        cached_mode = _EGRESS_CACHE.get("mode", "")
 
     same_node = (not active_node) or (cached_node == active_node)
-    if not force and cached is not None and same_node and (now - cached_ts) < EGRESS_CACHE_TTL:
+    same_pid = (not sb_pid) or (cached_pid == sb_pid)
+    same_mode = (not mode) or (cached_mode == mode)
+    same_session = same_node and same_pid and same_mode and (not bust_geoip)
+
+    if not force and not bust_geoip and cached is not None and same_session and (now - cached_ts) < EGRESS_CACHE_TTL:
         return cached
 
-    # Steady-state L7 check: if GeoIP is fresh for this node, verify via zero-rate-limit 204 probe
+    # Steady-state L7 check: if GeoIP is fresh for this exact session (node+pid+mode), verify via 204 probe
     if (
         cached is not None
         and cached.get("ok")
         and cached.get("source") != "generate_204"
-        and same_node
+        and same_session
         and (now - geoip_ts) < GEOIP_CACHE_TTL
     ):
-        l7_ok, l7_err = _probe_http_204(timeout=3.0)
+        l7_ok, l7_err = _probe_http_204(timeout=4.0)
         if l7_ok:
             refreshed = dict(cached)
             with _EGRESS_LOCK:
@@ -324,6 +345,8 @@ def probe_egress(force: bool = False, active_node: str = "") -> Dict[str, Any]:
     with _EGRESS_LOCK:
         _EGRESS_CACHE["ts"] = now_after
         _EGRESS_CACHE["data"] = result
+        _EGRESS_CACHE["sb_pid"] = sb_pid
+        _EGRESS_CACHE["mode"] = mode
         if result.get("ok") and result.get("source") != "generate_204":
             _EGRESS_CACHE["geoip_ts"] = now_after
             _EGRESS_CACHE["node"] = active_node
@@ -333,12 +356,21 @@ def probe_egress(force: bool = False, active_node: str = "") -> Dict[str, Any]:
 def _background_egress_refresher() -> None:
     while True:
         try:
+            mode = read_text(os.path.join(RUN_VPN_DIR, "mode"), "strict")
+            sb_pid = get_singbox_pid()
             proxies = query_clash_proxies()
             _, leaf_node, _, _, _ = resolve_active_node(proxies)
-            probe_egress(force=True, active_node=leaf_node)
+            probe_egress(force=True, active_node=leaf_node, sb_pid=sb_pid, mode=mode)
         except Exception:
             pass
         time.sleep(EGRESS_CACHE_TTL)
+
+
+def _redact_log_line(line: str) -> str:
+    cleaned = re.sub(r"https?://[^\s]+", "<url-redacted>", line.strip())
+    cleaned = re.sub(r"(?i)(Bearer\s+)[^\s\"']+", r"\1<redacted>", cleaned)
+    cleaned = re.sub(r"(?i)((?:password|secret|token|uuid)\s*[:=]\s*)[^\s\"',;]+", r"\1<redacted>", cleaned)
+    return cleaned
 
 
 def tail_singbox_errors(limit: int = 8) -> List[str]:
@@ -349,7 +381,7 @@ def tail_singbox_errors(limit: int = 8) -> List[str]:
         with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
             lines = f.readlines()[-200:]
         errs = [
-            re.sub(r"https?://[^\s]+", "<url-redacted>", ln.strip())
+            _redact_log_line(ln)
             for ln in lines
             if ("ERROR" in ln or "FATAL" in ln or "WARN" in ln)
         ]
@@ -370,12 +402,13 @@ def last_updater_line() -> str:
         return ""
 
 
-def collect_status(force_egress: bool = False, skip_egress: bool = False) -> Dict[str, Any]:
+def collect_status(force_egress: bool = False, skip_egress: bool = False, bust_geoip: bool = False) -> Dict[str, Any]:
     mode = read_text(os.path.join(RUN_VPN_DIR, "mode"), "strict")
     state = read_text(os.path.join(RUN_VPN_DIR, "state"), "UNKNOWN")
     agent_policy = read_text(os.path.join(RUN_VPN_DIR, "policy"), os.environ.get("VPN_AGENT_POLICY", "open") or "open")
     tun_up = is_tun_up()
-    sb_running = is_singbox_running()
+    sb_pid = get_singbox_pid()
+    sb_running = bool(sb_pid)
     proxies = query_clash_proxies()
     sel_now, leaf_node, delay_ms, reachable_count, total_nodes = resolve_active_node(proxies)
     auto_proxy_now = (proxies.get("auto-proxy") or {}).get("now") or ""
@@ -384,7 +417,13 @@ def collect_status(force_egress: bool = False, skip_egress: bool = False) -> Dic
             cached = _EGRESS_CACHE["data"]
         egress = cached or {"ok": False, "ip": "", "country": "", "org": "", "error": "fast-mode (skipped)"}
     else:
-        egress = probe_egress(force=force_egress, active_node=leaf_node)
+        egress = probe_egress(
+            force=force_egress,
+            active_node=leaf_node,
+            bust_geoip=bust_geoip,
+            sb_pid=sb_pid,
+            mode=mode,
+        )
 
     return {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
@@ -467,10 +506,10 @@ def render_html(st: Dict[str, Any]) -> str:
         <div class="kv" style="grid-column: 1 / -1;"><div class="k">Live Egress</div><div class="v">{egress_str}</div></div>
       </div>
       <div class="links">
-        <a href="/?refresh=1">Refresh Now</a>
-        <a href="https://ipinfo.io" target="_blank" rel="noreferrer">Open ipinfo.io</a>
+        <a href="/?refresh=1&amp;bust=1">Refresh Now</a>
+        <a href="https://ipinfo.io/json" target="_blank" rel="noreferrer">Open ipinfo.io/json</a>
         <a href="https://ipleak.net" target="_blank" rel="noreferrer">DNS / WebRTC Leak Test</a>
-        <a href="http://127.0.0.1:{os.environ.get('OMNIROUTE_PORT', '20128')}" target="_blank" rel="noreferrer">OmniRoute UI</a>
+        <a href="http://127.0.0.1:{html.escape(_safe_port(os.environ.get('OMNIROUTE_PORT', '20128')))}" target="_blank" rel="noreferrer">OmniRoute UI</a>
       </div>
     </div>
     <div class="card">
@@ -486,6 +525,15 @@ def render_html(st: Dict[str, Any]) -> str:
 """
 
 
+def _safe_port(raw: str, default: str = "20128") -> str:
+    val = (raw or "").strip()
+    if val.isdigit():
+        num = int(val)
+        if 1 <= num <= 65535:
+            return str(num)
+    return default
+
+
 class StatusHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
@@ -495,6 +543,13 @@ class StatusHandler(BaseHTTPRequestHandler):
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            )
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -506,19 +561,20 @@ class StatusHandler(BaseHTTPRequestHandler):
         q = urllib.parse.parse_qs(parsed.query)
         force = q.get("refresh", ["0"])[0] == "1"
         fast = q.get("fast", ["0"])[0] == "1"
+        bust = q.get("bust", ["0"])[0] == "1"
 
         if parsed.path == "/healthz":
             self._send_bytes(200, "application/json; charset=utf-8", b'{"status":"ok"}\n')
             return
 
         if parsed.path == "/api/status":
-            data = collect_status(force_egress=force, skip_egress=fast)
+            data = collect_status(force_egress=force, skip_egress=fast, bust_geoip=bust)
             body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
             self._send_bytes(200, "application/json; charset=utf-8", body)
             return
 
         if parsed.path in {"/", "/index.html", "/status"}:
-            data = collect_status(force_egress=force, skip_egress=fast)
+            data = collect_status(force_egress=force, skip_egress=fast, bust_geoip=bust)
             body = render_html(data).encode("utf-8")
             self._send_bytes(200, "text/html; charset=utf-8", body)
             return

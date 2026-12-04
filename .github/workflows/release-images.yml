@@ -43,10 +43,8 @@ jobs:
       - name: Run unit tests before publishing
         run: python3 -m unittest discover -s tests -v
 
-      - name: Resolve lowercase GHCR repository name & sing-box arm64 SHA256
+      - name: Resolve lowercase GHCR repository name & pinned sing-box arm64 SHA256
         id: vars
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           IMAGE_NAME="${REGISTRY}/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
@@ -55,14 +53,11 @@ jobs:
           PLATFORMS="${{ github.event.inputs.platforms || 'linux/amd64,linux/arm64' }}"
           echo "platforms=${PLATFORMS}" >> "$GITHUB_OUTPUT"
 
-          SB_VER="$(sed -nE 's/^ARG SING_BOX_VERSION=(.+)$/\1/p' Dockerfile | head -n 1)"
-          ARM64_TARBALL="sing-box-${SB_VER}-linux-arm64.tar.gz"
-          ARM64_SHA="$(curl -fsSL \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v${SB_VER}" \
-            | jq -r --arg name "$ARM64_TARBALL" '.assets[] | select(.name == $name) | .digest // empty' \
-            | sed 's/^sha256://')"
+          ARM64_SHA="$(sed -nE 's/^ARG SING_BOX_SHA256_ARM64=([0-9a-f]{64})$/\1/p' Dockerfile | head -n 1)"
+          if [[ -z "$ARM64_SHA" ]]; then
+            echo "ERROR: Dockerfile must pin a 64-hex-char SING_BOX_SHA256_ARM64 digest." >&2
+            exit 1
+          fi
           echo "sing_box_sha256_arm64=${ARM64_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU (for multi-arch arm64 builds)

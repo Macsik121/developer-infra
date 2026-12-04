@@ -15,6 +15,8 @@
 set -euo pipefail
 
 RUN_VPN_DIR="${DEV_INFRA_RUN_DIR:-/run}/vpn"
+STATE_DIR="${DEV_INFRA_SINGBOX_STATE_DIR:-/var/lib/sing-box}"
+SING_BOX_BIN="${SING_BOX_BIN:-/usr/local/bin/sing-box}"
 TUN_IFACE="${VPN_TUN_IFACE:-sing-tun}"
 CLASH_API_URL="${CLASH_API_URL:-http://127.0.0.1:9090}"
 VPN_STATUS_URL="${VPN_STATUS_URL:-http://127.0.0.1:9099}"
@@ -235,6 +237,74 @@ cmd_init() {
     esac
 }
 
+close_clash_connections() {
+    local secret_file="${RUN_VPN_DIR}/clash_secret"
+    [[ -r "$secret_file" ]] || return 0
+    command -v curl >/dev/null 2>&1 || return 0
+    local secret
+    secret="$(tr -d '[:space:]' < "$secret_file")"
+    [[ -n "$secret" ]] || return 0
+    curl -fsS --max-time 2 -X DELETE \
+        -H "Authorization: Bearer ${secret}" \
+        "${CLASH_API_URL}/connections" >/dev/null 2>&1 || true
+}
+
+clear_singbox_cache() {
+    rm -f "${STATE_DIR}/cache.db" "${STATE_DIR}/cache.db-wal" "${STATE_DIR}/cache.db-shm" 2>/dev/null || true
+}
+
+mark_switching() {
+    mkdir -p "$RUN_VPN_DIR"
+    date +%s > "${RUN_VPN_DIR}/switching" 2>/dev/null || true
+}
+
+clear_switching() {
+    rm -f "${RUN_VPN_DIR}/switching" 2>/dev/null || true
+}
+
+clean_restart_singbox() {
+    local mode="${1:-strict}"
+    local expect_tun=1
+    [[ "$mode" == "proxy" ]] && expect_tun=0
+
+    mark_switching
+    # 1. Sever any live Chromium/app sockets tied to the previous server
+    close_clash_connections
+    # 2. Flush persisted cache.db so DNS/RDRC/selector starts 100% clean like first boot
+    clear_singbox_cache
+
+    if command -v supervisorctl >/dev/null 2>&1; then
+        supervisorctl restart sing-box >/dev/null 2>&1 || supervisorctl start sing-box >/dev/null 2>&1 || true
+        if [[ "${VPN_CTL_SKIP_WAIT:-0}" != "1" ]]; then
+            local secret=""
+            [[ -r "${RUN_VPN_DIR}/clash_secret" ]] && secret="$(tr -d '[:space:]' < "${RUN_VPN_DIR}/clash_secret")"
+            for _ in $(seq 1 30); do
+                local tun_ok=1
+                if [[ "$expect_tun" -eq 1 ]]; then
+                    ip link show "$TUN_IFACE" >/dev/null 2>&1 || tun_ok=0
+                fi
+                local api_ok=1
+                if [[ -n "$secret" ]] && command -v curl >/dev/null 2>&1; then
+                    curl -fsS --max-time 1 -H "Authorization: Bearer ${secret}" "${CLASH_API_URL}/proxies" >/dev/null 2>&1 || api_ok=0
+                fi
+                if [[ "$tun_ok" -eq 1 && "$api_ok" -eq 1 ]]; then
+                    break
+                fi
+                sleep 0.5
+            done
+        fi
+    fi
+
+    # 3. Re-assert fwmark bypass rule & TUN DNS after sing-box auto_route finishes
+    if [[ "$mode" == "strict" ]]; then
+        ensure_fwmark_routing
+        set_tun_resolv_conf
+    elif [[ "$mode" == "fallback" ]]; then
+        ensure_fwmark_routing
+    fi
+    clear_switching
+}
+
 cmd_strict() {
     require_root
     local prev_mode=""
@@ -245,19 +315,13 @@ cmd_strict() {
         python3 /usr/local/lib/dev-infra/vpn-sub-updater.py --once || true
     fi
     apply_strict_rules
-    if command -v supervisorctl >/dev/null 2>&1; then
-        if [[ "$prev_mode" == "proxy" ]]; then
-            supervisorctl restart sing-box >/dev/null 2>&1 || true
-        else
-            supervisorctl start sing-box >/dev/null 2>&1 || true
-        fi
-    fi
+    clean_restart_singbox "strict"
     if ip link show "$TUN_IFACE" >/dev/null 2>&1; then
         write_file_atomic "${RUN_VPN_DIR}/state" "UP"
     else
         write_file_atomic "${RUN_VPN_DIR}/state" "DOWN_STRICT"
     fi
-    echo "[vpn-ctl] Mode set to STRICT (IPv4 + IPv6 + Docker DNS kill-switch + fwmark routing active)."
+    echo "[vpn-ctl] Mode set to STRICT (IPv4 + IPv6 + Docker DNS kill-switch + clean sing-box restart active)."
 }
 
 cmd_fallback() {
@@ -271,19 +335,13 @@ cmd_fallback() {
     if [[ "$prev_mode" == "proxy" ]] && [[ -f /usr/local/lib/dev-infra/vpn-sub-updater.py ]]; then
         python3 /usr/local/lib/dev-infra/vpn-sub-updater.py --once || true
     fi
-    if command -v supervisorctl >/dev/null 2>&1; then
-        if [[ "$prev_mode" == "proxy" ]]; then
-            supervisorctl restart sing-box >/dev/null 2>&1 || true
-        else
-            supervisorctl start sing-box >/dev/null 2>&1 || true
-        fi
-    fi
+    clean_restart_singbox "fallback"
     if ip link show "$TUN_IFACE" >/dev/null 2>&1; then
         write_file_atomic "${RUN_VPN_DIR}/state" "UP"
     else
         write_file_atomic "${RUN_VPN_DIR}/state" "DOWN_FALLBACK"
     fi
-    echo "[vpn-ctl] Mode set to FALLBACK (VPN active; direct egress permitted on failure)."
+    echo "[vpn-ctl] Mode set to FALLBACK (VPN cleanly restarted; direct egress permitted on failure)."
 }
 
 cmd_proxy() {
@@ -294,9 +352,7 @@ cmd_proxy() {
     if [[ -f /usr/local/lib/dev-infra/vpn-sub-updater.py ]]; then
         python3 /usr/local/lib/dev-infra/vpn-sub-updater.py --once || true
     fi
-    if command -v supervisorctl >/dev/null 2>&1; then
-        supervisorctl restart sing-box >/dev/null 2>&1 || true
-    fi
+    clean_restart_singbox "proxy"
     echo "[vpn-ctl] Mode set to PROXY (no TUN; internal HTTP/SOCKS5 proxy active at http://127.0.0.1:2080)."
     echo "[vpn-ctl] Use 'open-chromium --proxy' or export HTTP_PROXY=http://127.0.0.1:2080 HTTPS_PROXY=http://127.0.0.1:2080"
 }
@@ -312,25 +368,63 @@ cmd_direct() {
     echo "[vpn-ctl] Mode set to DIRECT (VPN stopped; host network / unprotected direct egress active)."
 }
 
+cmd_restart() {
+    require_root
+    local mode="strict"
+    [[ -r "${RUN_VPN_DIR}/mode" ]] && mode="$(tr -d '[:space:]' < "${RUN_VPN_DIR}/mode" 2>/dev/null || echo strict)"
+    if [[ "$mode" == "direct" ]]; then
+        echo "[vpn-ctl] Mode is DIRECT (sing-box intentionally stopped). Run 'vpn-ctl strict' to re-enable VPN."
+        return 0
+    fi
+    if [[ "$mode" == "strict" ]]; then
+        apply_strict_rules
+    elif [[ "$mode" == "fallback" ]]; then
+        ensure_fwmark_routing
+    fi
+    clean_restart_singbox "$mode"
+    if [[ "$mode" == "proxy" ]]; then
+        write_file_atomic "${RUN_VPN_DIR}/state" "PROXY_ONLY"
+    elif ip link show "$TUN_IFACE" >/dev/null 2>&1; then
+        write_file_atomic "${RUN_VPN_DIR}/state" "UP"
+    else
+        write_file_atomic "${RUN_VPN_DIR}/state" "DOWN_${mode^^}"
+    fi
+    echo "[vpn-ctl] Cleanly restarted sing-box (cache.db flushed, connections reset, mode=${mode})."
+    if [[ "${VPN_CTL_OFFLINE_STATUS:-0}" != "1" ]]; then
+        cmd_status
+    fi
+}
+
 cmd_bootstrap_allow() {
     require_root
     local host="${1:-}"
     [[ -n "$host" ]] || { echo "[vpn-ctl] Missing host for bootstrap-allow" >&2; exit 1; }
+    if [[ ! "$host" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$ ]]; then
+        echo "[vpn-ctl] ERROR: Invalid bootstrap host '${host}'." >&2
+        exit 1
+    fi
     ensure_backend_or_halt
 
-    # Temporarily restore Docker DNS and allow 127.0.0.11 BEFORE resolving subscription host
+    # Temporarily restore Docker DNS and allow 127.0.0.11 BEFORE resolving subscription host.
+    # Scope bootstrap rules to UID 0 (root/vpn-sub-updater) when xt_owner is supported so
+    # unprivileged coder/Chromium processes have zero DNS/TCP leak window during refresh.
     restore_resolv_conf
     "$IPT4" -N "$BS_CHAIN" 2>/dev/null || true
     "$IPT4" -F "$BS_CHAIN"
-    "$IPT4" -A "$BS_CHAIN" -d 127.0.0.11 -j ACCEPT
+    local owner_args=()
+    if "$IPT4" -A "$BS_CHAIN" -m owner --uid-owner 0 -d 127.0.0.11 -j ACCEPT 2>/dev/null; then
+        owner_args=(-m owner --uid-owner 0)
+    else
+        "$IPT4" -A "$BS_CHAIN" -d 127.0.0.11 -j ACCEPT
+    fi
     for _ in 1 2 3 4 5; do "$IPT4" -D "$KS_CHAIN" -j "$BS_CHAIN" 2>/dev/null || break; done
     "$IPT4" -I "$KS_CHAIN" 1 -j "$BS_CHAIN" 2>/dev/null || true
 
     local ips
-    ips="$(python3 -c 'import socket,sys; print("\n".join(sorted({r[4][0] for r in socket.getaddrinfo(sys.argv[1], 443, socket.AF_INET)})))' "$host" 2>/dev/null || true)"
+    ips="$(python3 -c 'import ipaddress,socket,sys; out=set(); [out.add(r[4][0]) for r in socket.getaddrinfo(sys.argv[1], 443, socket.AF_INET) if ipaddress.IPv4Address(r[4][0]).is_global]; print("\n".join(sorted(out)))' "$host" 2>/dev/null || true)"
     while IFS= read -r ip; do
-        [[ -n "$ip" ]] || continue
-        "$IPT4" -A "$BS_CHAIN" -d "$ip" -p tcp --dport 443 -j ACCEPT
+        [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+        "$IPT4" -A "$BS_CHAIN" "${owner_args[@]}" -d "$ip" -p tcp --dport 443 -j ACCEPT
     done <<< "$ips"
 }
 
@@ -440,6 +534,61 @@ if errors:
 '
 }
 
+set_config_selector_default() {
+    local new_default="$1"
+    local cfg_path="${STATE_DIR}/config.active.json"
+    [[ -f "$cfg_path" ]] || return 1
+    CFG_PATH="$cfg_path" NEW_DEFAULT="$new_default" SING_BOX_BIN="$SING_BOX_BIN" python3 -c '
+import json, os, subprocess, sys
+
+cfg_path = os.environ["CFG_PATH"]
+target = os.environ["NEW_DEFAULT"]
+sb_bin = os.environ.get("SING_BOX_BIN", "/usr/local/bin/sing-box")
+
+with open(cfg_path, "r", encoding="utf-8") as f:
+    cfg = json.load(f)
+
+updated = False
+prev_default = "auto-proxy"
+for ob in cfg.get("outbounds") or []:
+    if isinstance(ob, dict) and ob.get("tag") == "proxy-select":
+        outbounds = [x for x in (ob.get("outbounds") or []) if x != "direct"]
+        if target not in outbounds:
+            print(f"ERROR: target {target!r} is not in proxy-select outbounds", file=sys.stderr)
+            sys.exit(2)
+        prev_default = ob.get("default") or "auto-proxy"
+        ob["outbounds"] = outbounds
+        ob["default"] = target
+        ob["interrupt_exist_connections"] = True
+        updated = True
+    elif isinstance(ob, dict) and ob.get("tag") == "auto-proxy":
+        ob["interrupt_exist_connections"] = True
+
+if not updated:
+    sys.exit(3)
+
+tmp_path = cfg_path + ".select.tmp"
+fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+
+if os.path.isfile(sb_bin) and os.access(sb_bin, os.X_OK):
+    res = subprocess.run([sb_bin, "check", "-c", tmp_path], capture_output=True, text=True, timeout=15)
+    if res.returncode != 0:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        print((res.stderr or res.stdout).strip(), file=sys.stderr)
+        sys.exit(4)
+
+os.replace(tmp_path, cfg_path)
+os.chmod(cfg_path, 0o600)
+print(prev_default)
+'
+}
+
 cmd_select() {
     require_root
     local secret_file="${RUN_VPN_DIR}/clash_secret"
@@ -464,24 +613,26 @@ sel_now = sel.get("now", "n/a")
 auto_now = auto.get("now", "n/a")
 print(f"Active Selector : {sel_now}" + (f" -> {auto_now}" if sel_now == "auto-proxy" else ""))
 print("Available nodes :")
-for idx, name in enumerate(sel.get("all", []), start=1):
+nodes = [n for n in sel.get("all", []) if n != "direct"]
+for idx, name in enumerate(nodes, start=1):
     hist = (p.get(name) or {}).get("history") or []
     delay = hist[-1].get("delay") if hist else None
     delay_s = f"({int(delay)} ms)" if isinstance(delay, (int, float)) and delay > 0 else "(untested/timeout)"
     if name == "auto-proxy":
         delay_s = f"[resolved: {auto_now}]"
-    elif name == "direct":
-        delay_s = "[bypass]"
     mark = " *" if name == sel_now else ""
     print(f"  {idx:2d}. {name:<42s} {delay_s}{mark}")
-print("\nTip: select by number (vpn-ctl select 2) or exact name.")
+print("\nTip: select by number (vpn-ctl select 2) or exact name. To bypass VPN intentionally, use: vpn-ctl direct")
 '
     else
         local resolved_target
         resolved_target="$(printf '%s' "$proxies_json" | python3 -c '
 import json, sys
 arg = sys.argv[1].strip()
-all_nodes = json.load(sys.stdin).get("proxies", {}).get("proxy-select", {}).get("all", [])
+all_nodes = [n for n in json.load(sys.stdin).get("proxies", {}).get("proxy-select", {}).get("all", []) if n != "direct"]
+if arg.lower() == "direct":
+    print("ERROR: direct bypass inside proxy-select is blocked to prevent silent IP leaks. Use: vpn-ctl direct", file=sys.stderr)
+    sys.exit(2)
 if arg.isdigit():
     idx = int(arg)
     if 1 <= idx <= len(all_nodes):
@@ -489,16 +640,97 @@ if arg.isdigit():
         sys.exit(0)
     print(f"ERROR: index {idx} out of range (1..{len(all_nodes)})", file=sys.stderr)
     sys.exit(2)
+if arg not in all_nodes:
+    print(f"ERROR: node {arg!r} not found in proxy-select. Run vpn-ctl select to list valid nodes.", file=sys.stderr)
+    sys.exit(2)
 print(arg)
 ' "$target")"
-        local payload
-        payload="$(python3 -c 'import json,sys; print(json.dumps({"name": sys.argv[1]}))' "$resolved_target")"
-        curl -fsS -X PUT \
-            -H "Authorization: Bearer ${secret}" \
-            -H "Content-Type: application/json" \
-            -d "$payload" \
-            "${CLASH_API_URL}/proxies/proxy-select" >/dev/null
-        echo "[vpn-ctl] Switched proxy-select -> ${resolved_target}"
+
+        local mode="strict"
+        [[ -r "${RUN_VPN_DIR}/mode" ]] && mode="$(tr -d '[:space:]' < "${RUN_VPN_DIR}/mode" 2>/dev/null || echo strict)"
+
+        local prev_default="auto-proxy"
+        local persisted=0
+        if [[ -f "${STATE_DIR}/config.active.json" ]]; then
+            if prev_default="$(set_config_selector_default "$resolved_target")"; then
+                persisted=1
+            fi
+        fi
+
+        if [[ "$persisted" -eq 1 ]] && command -v supervisorctl >/dev/null 2>&1; then
+            echo "[vpn-ctl] Switching proxy-select -> ${resolved_target} (clean sing-box restart + cache flush)..."
+            if [[ "$mode" == "strict" ]]; then
+                apply_strict_rules
+            elif [[ "$mode" == "fallback" ]]; then
+                ensure_fwmark_routing
+            fi
+            clean_restart_singbox "$mode"
+        else
+            local payload
+            payload="$(python3 -c 'import json,sys; print(json.dumps({"name": sys.argv[1]}))' "$resolved_target")"
+            curl -fsS -X PUT \
+                -H "Authorization: Bearer ${secret}" \
+                -H "Content-Type: application/json" \
+                -d "$payload" \
+                "${CLASH_API_URL}/proxies/proxy-select" >/dev/null
+            close_clash_connections
+            echo "[vpn-ctl] Switched proxy-select -> ${resolved_target} (active connections reset)"
+        fi
+
+        # Verify live L7 HTTPS egress on the newly selected server; auto-rollback if manual node is dead
+        if [[ "${VPN_CTL_OFFLINE_STATUS:-0}" != "1" ]] && command -v curl >/dev/null 2>&1; then
+            local verify_json=""
+            for _ in 1 2; do
+                verify_json="$(curl -fsS --max-time 12 "${VPN_STATUS_URL}/api/status?refresh=1&bust=1" 2>/dev/null || true)"
+                if [[ -n "$verify_json" ]] && printf '%s' "$verify_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if (d.get("egress") or {}).get("ok") else 1)' 2>/dev/null; then
+                    break
+                fi
+                sleep 1
+            done
+
+            if [[ -n "$verify_json" ]]; then
+                local verify_summary=""
+                if verify_summary="$(printf '%s' "$verify_json" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+eg = d.get("egress") or {}
+if not eg.get("ok"):
+    print(eg.get("error") or "no egress")
+    sys.exit(1)
+ip = eg.get("ip") or "verified"
+country = eg.get("country") or ""
+org = eg.get("org") or ""
+head = f"{ip} ({country})" if country else ip
+print(f"{head} - {org}" if org else head)
+')"; then
+                    write_file_atomic "${RUN_VPN_DIR}/state" "UP"
+                    echo "[vpn-ctl] Verified live egress on '${resolved_target}': ${verify_summary}"
+                else
+                    echo "[vpn-ctl] ERROR: Node '${resolved_target}' failed live HTTPS egress check (${verify_summary})." >&2
+                    if [[ "$resolved_target" != "auto-proxy" ]] && [[ "${VPN_CTL_ALLOW_DEAD_SELECT:-0}" != "1" ]]; then
+                        local rollback_target="auto-proxy"
+                        if [[ -n "$prev_default" && "$prev_default" != "$resolved_target" && "$prev_default" != "direct" ]]; then
+                            rollback_target="$prev_default"
+                        fi
+                        echo "[vpn-ctl] Rolling back cleanly to '${rollback_target}' so VPN stays strictly operational..." >&2
+                        if [[ "$persisted" -eq 1 ]]; then
+                            set_config_selector_default "$rollback_target" >/dev/null 2>&1 || true
+                            clean_restart_singbox "$mode"
+                        else
+                            local rb_payload
+                            rb_payload="$(python3 -c 'import json,sys; print(json.dumps({"name": sys.argv[1]}))' "$rollback_target")"
+                            curl -fsS -X PUT \
+                                -H "Authorization: Bearer ${secret}" \
+                                -H "Content-Type: application/json" \
+                                -d "$rb_payload" \
+                                "${CLASH_API_URL}/proxies/proxy-select" >/dev/null 2>&1 || true
+                            close_clash_connections
+                        fi
+                        exit 1
+                    fi
+                fi
+            fi
+        fi
     fi
 }
 
@@ -629,7 +861,8 @@ Commands:
   direct                    Bypass VPN intentionally (root/host)
   update                    Refresh subscription immediately with TCP pre-probe (root/host)
   retest                    Benchmark all nodes in auto-proxy via Clash API (root/host)
-  select [number|node-tag]  Show numbered node list or switch active node via Clash API (root/host)
+  select [number|node-tag]  List nodes or switch server with clean sing-box restart & live IP check (root/host)
+  restart                   Cleanly restart sing-box (flush cache.db, reset connections, verify TUN/egress) (root/host)
 EOF
 }
 
@@ -647,6 +880,7 @@ case "$ACTION" in
     update)           cmd_update ;;
     retest)           cmd_retest ;;
     select)           cmd_select "${1:-}" ;;
+    restart)          cmd_restart ;;
     bootstrap-allow)  cmd_bootstrap_allow "${1:-}" ;;
     bootstrap-revoke) cmd_bootstrap_revoke ;;
     -h|--help|help)   usage ;;

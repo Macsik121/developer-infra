@@ -30,6 +30,7 @@ import json
 import os
 import random
 import re
+import secrets
 import signal
 import socket
 import ssl
@@ -151,7 +152,7 @@ def is_truthy(val: Optional[str]) -> bool:
 
 
 def is_ssrf_host(host: str) -> bool:
-    """Reject loopback, unspecified, link-local, and localhost targets (ST-5)."""
+    """Reject loopback, unspecified, link-local, private, reserved, multicast, and localhost targets (ST-5)."""
     if not host:
         return True
     cleaned = host.strip().lower().strip("[]")
@@ -161,7 +162,14 @@ def is_ssrf_host(host: str) -> bool:
         return True
     try:
         ip = ipaddress.ip_address(cleaned)
-        if ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast:
+        if (
+            ip.is_loopback
+            or ip.is_unspecified
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_private
+            or ip.is_reserved
+        ):
             return True
     except ValueError:
         if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
@@ -981,8 +989,9 @@ def build_singbox_config(
         {
             "type": "selector",
             "tag": "proxy-select",
-            "outbounds": ["auto-proxy", *node_tags, "direct"],
+            "outbounds": ["auto-proxy", *node_tags],
             "default": "auto-proxy",
+            "interrupt_exist_connections": True,
         },
         {
             "type": "urltest",
@@ -992,6 +1001,7 @@ def build_singbox_config(
             "interval": "1m",
             "tolerance": 80,
             "idle_timeout": "30m",
+            "interrupt_exist_connections": True,
         },
         *nodes,
         {
@@ -1166,7 +1176,11 @@ def _create_marked_connection(
             for res in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
         ]
 
-    for ip_str in ips:
+    safe_ips = [ip_str for ip_str in ips if not is_ssrf_host(ip_str)]
+    if ips and not safe_ips:
+        raise ValueError(f"Resolved IP for {host} points to a blocked local/private network")
+
+    for ip_str in safe_ips:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             sock.settimeout(timeout)
@@ -1187,6 +1201,81 @@ def _create_marked_connection(
     if last_err is not None:
         raise last_err
     raise OSError(f"Could not connect to {host}:{port}")
+
+
+def _create_safe_connection(
+    address: Tuple[str, int],
+    timeout: float = FETCH_TIMEOUT,
+    source_address: Optional[Tuple[str, int]] = None,
+) -> socket.socket:
+    host, port = address
+    if is_ssrf_host(host):
+        raise ValueError(f"Blocked local/private subscription host: {host}")
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    safe_infos = [info for info in infos if not is_ssrf_host(str(info[4][0]))]
+    if infos and not safe_infos:
+        raise ValueError(f"Resolved IP for {host} points to a blocked local/private network")
+
+    last_err: Optional[OSError] = None
+    for family, socktype, proto, _canon, sockaddr in safe_infos:
+        sock = socket.socket(family, socktype, proto)
+        try:
+            sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as exc:
+            last_err = exc
+            try:
+                sock.close()
+            except OSError:
+                pass
+    if last_err is not None:
+        raise last_err
+    raise OSError(f"Could not connect to {host}:{port}")
+
+
+class _SafeHTTPConnection(http.client.HTTPConnection):
+    def connect(self) -> None:
+        self.sock = _create_safe_connection((self.host, self.port), self.timeout or FETCH_TIMEOUT, self.source_address)
+
+
+class _SafeHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        raw_sock = _create_safe_connection((self.host, self.port), self.timeout or FETCH_TIMEOUT, self.source_address)
+        ctx = self._context if hasattr(self, "_context") else ssl.create_default_context()
+        self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
+
+
+class _SafeHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_SafeHTTPConnection, req)
+
+
+class _SafeHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_SafeHTTPSConnection, req, context=ssl.create_default_context())
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    max_redirections = 5
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Optional[urllib.request.Request]:
+        parsed = urllib.parse.urlsplit(newurl)
+        if parsed.scheme not in {"http", "https"}:
+            raise ValueError(f"Blocked redirect to unsupported scheme: {parsed.scheme}")
+        if is_ssrf_host(parsed.hostname or ""):
+            raise ValueError("Blocked redirect to local or private address")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 class _MarkedHTTPConnection(http.client.HTTPConnection):
@@ -1217,12 +1306,12 @@ def fetch_subscription_bytes(
     timeout: int = FETCH_TIMEOUT,
     use_fwmark: bool = False,
 ) -> bytes:
-    """Download subscription payload with strict size cap, timeout, and optional SO_MARK=255 bypass."""
+    """Download subscription payload with strict size cap, timeout, safe redirects, and optional SO_MARK=255 bypass."""
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme not in {"http", "https"}:
         raise ValueError(f"Unsupported subscription scheme: {parsed.scheme}")
     if is_ssrf_host(parsed.hostname or ""):
-        raise ValueError("Subscription URL points to a blocked local/SSRF host")
+        raise ValueError("Subscription URL points to a blocked local/private host")
 
     req = urllib.request.Request(
         url,
@@ -1232,9 +1321,9 @@ def fetch_subscription_bytes(
         },
     )
     opener = (
-        urllib.request.build_opener(_MarkedHTTPHandler(), _MarkedHTTPSHandler())
+        urllib.request.build_opener(_MarkedHTTPHandler(), _MarkedHTTPSHandler(), _SafeRedirectHandler())
         if use_fwmark
-        else urllib.request.build_opener()
+        else urllib.request.build_opener(_SafeHTTPHandler(), _SafeHTTPSHandler(), _SafeRedirectHandler())
     )
     chunks: List[bytes] = []
     total = 0
@@ -1331,7 +1420,20 @@ def atomic_apply_config(
     return True, changed, ""
 
 
+def clear_singbox_cache(state_dir: Optional[str] = None) -> None:
+    """Remove persisted cache.db so sing-box starts with clean DNS/RDRC/selector state."""
+    base = state_dir or STATE_DIR
+    for suffix in ("cache.db", "cache.db-wal", "cache.db-shm"):
+        p = os.path.join(base, suffix)
+        try:
+            if os.path.exists(p):
+                os.remove(p)
+        except OSError:
+            pass
+
+
 def restart_singbox() -> None:
+    clear_singbox_cache()
     try:
         res = subprocess.run(
             ["supervisorctl", "restart", "sing-box"],
@@ -1340,7 +1442,7 @@ def restart_singbox() -> None:
             timeout=20,
         )
         if res.returncode == 0:
-            log("Reloaded sing-box via supervisorctl")
+            log("Reloaded sing-box cleanly via supervisorctl (cleared cache.db)")
         else:
             log(f"supervisorctl restart sing-box returned {res.returncode}: {res.stderr.strip()}")
     except Exception as exc:
@@ -1424,9 +1526,38 @@ def heal_colliding_active_config(
     return False
 
 
+def ensure_clash_secret(run_vpn_dir: Optional[str] = None) -> str:
+    """Return existing Clash API secret or generate a cryptographically random 48-hex-char secret."""
+    base_dir = run_vpn_dir or RUN_VPN_DIR
+    secret_path = os.path.join(base_dir, "clash_secret")
+    existing = read_text_file(secret_path)
+    if existing:
+        return existing
+    generated = secrets.token_hex(24)
+    try:
+        os.makedirs(base_dir, exist_ok=True)
+        tmp_path = f"{secret_path}.tmp"
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(generated + "\n")
+        os.replace(tmp_path, secret_path)
+        mode = 0o600
+        try:
+            import grp
+            gid = grp.getgrnam("vpnstatus").gr_gid
+            os.chown(secret_path, 0, gid)
+            mode = 0o640
+        except (ImportError, KeyError, PermissionError, OSError):
+            pass
+        os.chmod(secret_path, mode)
+    except OSError:
+        pass
+    return generated
+
+
 def perform_update(cold_start: bool = False) -> bool:
     sub_url = read_text_file(os.path.join(RUN_VPN_DIR, "subscription_url"))
-    clash_secret = read_text_file(os.path.join(RUN_VPN_DIR, "clash_secret")) or "dev-infra-secret"
+    clash_secret = ensure_clash_secret(RUN_VPN_DIR)
     current_mode = read_text_file(os.path.join(RUN_VPN_DIR, "mode")) or "strict"
     proxy_only = current_mode == "proxy"
 
@@ -1499,6 +1630,11 @@ def perform_update(cold_start: bool = False) -> bool:
                 else:
                     raise
 
+            # Immediately close temporary bootstrap rule & restore TUN resolv.conf BEFORE probing/restarting
+            if bootstrap_opened:
+                run_bootstrap_cmd("bootstrap-revoke")
+                bootstrap_opened = False
+
             uris = decode_subscription_payload(raw_bytes)
 
             # Parse a wide pool first so TCP pre-probe can filter out unreachable RU/bridge nodes
@@ -1556,6 +1692,8 @@ def perform_update(cold_start: bool = False) -> bool:
                         f"Applied dynamic config ({len(nodes)} nodes, proxy_only={proxy_only}, "
                         f"policy={policy_info['summary']}, changed={changed})"
                     )
+                    if cold_start:
+                        clear_singbox_cache()
                     if changed and (not cold_start or had_existing_active):
                         restart_singbox()
                     return True

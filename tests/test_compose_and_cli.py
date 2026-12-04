@@ -91,8 +91,10 @@ class TestComposeAndCli(unittest.TestCase):
         self.assertIn("/tmp/.X11-unix", headless)
 
         x11 = (ROOT / "docker-compose.x11.yaml").read_text(encoding="utf-8")
+        self.assertIn("ipc: host", x11)
         self.assertIn("/tmp/.X11-unix:/tmp/.X11-unix", x11)
         self.assertIn("HOST_DISPLAY", x11)
+        self.assertIn("DEV_INFRA_X11_NATIVE=1", x11)
 
     def test_env_example_covers_all_compose_variables(self):
         base = (ROOT / "docker-compose.yaml").read_text(encoding="utf-8")

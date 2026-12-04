@@ -14,6 +14,10 @@ set -euo pipefail
 MODELS_DIR="${HOME}/.config/omniroute"
 MODELS_FILE="${MODELS_DIR}/claude_models.json"
 OMNIROUTE_PORT="${OMNIROUTE_PORT:-20128}"
+if [[ ! "$OMNIROUTE_PORT" =~ ^[0-9]+$ ]] || (( OMNIROUTE_PORT < 1 || OMNIROUTE_PORT > 65535 )); then
+    echo "ERROR: Invalid OMNIROUTE_PORT '${OMNIROUTE_PORT}' (expected 1-65535)." >&2
+    exit 1
+fi
 OMNIROUTE_URL="http://127.0.0.1:${OMNIROUTE_PORT}"
 OMNIROUTE_LOG="/tmp/omniroute_${OMNIROUTE_PORT}.log"
 VPN_STATE_FILE="/run/vpn/state"
@@ -406,8 +410,23 @@ print_color "$C_CYAN"  $'\nStarting Claude Code via OmniRoute...'
 print_color "$C_WHITE" "Command: ${COMMAND}"
 print_color "$C_GRAY"  $'\n========================================\n'
 
+# Reject shell control operators and parse arguments safely without eval
+BAD_SHELL_RE=$'[;|&`<>$\n\r]'
+if [[ "$COMMAND" =~ $BAD_SHELL_RE ]]; then
+    print_color "$C_RED" "ERROR: Command contains unsupported shell control characters."
+    exit 1
+fi
+CMD_ARGS=()
+while IFS= read -r -d '' arg; do
+    CMD_ARGS+=("$arg")
+done < <(python3 -c 'import shlex,sys; [sys.stdout.write(t + "\0") for t in shlex.split(sys.argv[1])]' "$COMMAND")
+if [[ ${#CMD_ARGS[@]} -eq 0 ]]; then
+    print_color "$C_RED" "ERROR: Parsed command is empty."
+    exit 1
+fi
+
 set +e
-eval "$COMMAND"
+"${CMD_ARGS[@]}"
 CMD_EXIT_CODE=$?
 set -e
 

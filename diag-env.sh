@@ -39,12 +39,21 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ ! "$LINES" =~ ^[0-9]+$ ]] || (( LINES <= 0 )); then
+    echo "ERROR: --lines must be a positive integer (got '${LINES}')." >&2
+    exit 1
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 command -v docker >/dev/null 2>&1 || { echo "ERROR: docker CLI not found." >&2; exit 1; }
 [[ -f "$ENV_FILE" ]] || { echo "ERROR: Env file '${ENV_FILE}' not found." >&2; exit 1; }
 
-OMNI_PORT="$(grep -E '^OMNIROUTE_PORT=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d'=' -f2- | tr -d '\r' || true)"
+OMNI_PORT="$(grep -E '^OMNIROUTE_PORT=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d'=' -f2- | tr -d '\r\"'\'' ' || true)"
 OMNI_PORT="${OMNI_PORT:-20128}"
+if [[ ! "$OMNI_PORT" =~ ^[0-9]+$ ]] || (( OMNI_PORT < 1 || OMNI_PORT > 65535 )); then
+    echo "ERROR: Invalid OMNIROUTE_PORT '${OMNI_PORT}' in ${ENV_FILE} (expected 1-65535)." >&2
+    exit 1
+fi
 
 TS="$(date +%Y%m%d-%H%M%S)"
 BUNDLE_DIR="$(pwd)/diagnostics/diag-${TS}"
@@ -329,7 +338,8 @@ fi
 
 step_msg "[2/4.6] Checking local loopback services (8080 / 9099 / ${OMNI_PORT})..."
 LOCAL_OUT="$(docker exec -u coder "$CONTAINER_ID" bash -c \
-    "printf 'code-server(8080): '; if command -v code-server >/dev/null 2>&1; then curl -fsS --max-time 2 http://127.0.0.1:8080/healthz >/dev/null 2>&1 && echo OK || echo FAIL; else echo 'SKIP(lite)'; fi; printf 'vpn-status(9099): '; (curl -fsS --max-time 2 http://127.0.0.1:9099/healthz >/dev/null 2>&1 || curl -fsS --max-time 6 'http://127.0.0.1:9099/api/status?fast=1' >/dev/null 2>&1) && echo OK || echo FAIL; printf 'omniroute(${OMNI_PORT}): '; if command -v omniroute >/dev/null 2>&1; then curl -fsS --max-time 2 http://127.0.0.1:${OMNI_PORT} >/dev/null 2>&1 && echo OK || echo FAIL; else echo 'SKIP(lite)'; fi" \
+    'omni_port="$1"; printf "code-server(8080): "; if command -v code-server >/dev/null 2>&1; then curl -fsS --max-time 2 http://127.0.0.1:8080/healthz >/dev/null 2>&1 && echo OK || echo FAIL; else echo "SKIP(lite)"; fi; printf "vpn-status(9099): "; (curl -fsS --max-time 2 http://127.0.0.1:9099/healthz >/dev/null 2>&1 || curl -fsS --max-time 6 "http://127.0.0.1:9099/api/status?fast=1" >/dev/null 2>&1) && echo OK || echo FAIL; printf "omniroute(%s): " "$omni_port"; if command -v omniroute >/dev/null 2>&1; then curl -fsS --max-time 2 "http://127.0.0.1:${omni_port}" >/dev/null 2>&1 && echo OK || echo FAIL; else echo "SKIP(lite)"; fi' \
+    _ "$OMNI_PORT" \
     2>&1 || true)"
 append_section "$NET_FILE" "Internal Loopback Services" "$LOCAL_OUT"
 if [[ "$CONTAINER_PROFILE" == "lite" ]]; then

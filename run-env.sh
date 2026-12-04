@@ -16,6 +16,7 @@ NO_BUILD=0
 LOCAL_BUILD=0
 CHECK_PORTS=0
 AUTO_PORT=0
+ALLOW_LAN=0
 
 usage() {
     cat <<EOF
@@ -27,6 +28,7 @@ Options:
   --env-file <path>        Path to .env file (default: .env)
   --check-ports            Inspect host port availability / owners & host VPN status, then exit
   --auto-port              Automatically increment (+1) conflicting host ports until free
+  --allow-lan              Explicitly permit non-loopback BIND_HOST (e.g. 0.0.0.0); blocked by default
   --detach, -d             Start container without attaching interactive shell
   --local-build            Force local BuildKit build (--build) instead of pulling pre-built GHCR image first
   --no-build               Start existing/cached local image without pulling or building (--no-build)
@@ -41,6 +43,7 @@ while [[ $# -gt 0 ]]; do
         --env-file)    ENV_FILE="${2:-}"; shift 2 ;;
         --check-ports) CHECK_PORTS=1; shift ;;
         --auto-port)   AUTO_PORT=1; shift ;;
+        --allow-lan)   ALLOW_LAN=1; shift ;;
         -d|--detach)   DETACH=1; shift ;;
         --local-build) LOCAL_BUILD=1; shift ;;
         --no-build)    NO_BUILD=1; shift ;;
@@ -79,21 +82,12 @@ is_weak() {
     return 1
 }
 
-if [[ "$CHECK_PORTS" -eq 0 ]]; then
-    CODE_PW="$(get_env_val CODE_SERVER_PASSWORD)"
-    VNC_PW="$(get_env_val VNC_PASSWORD)"
-    if is_weak "$CODE_PW"; then
-        echo "ERROR: Set a strong CODE_SERVER_PASSWORD (>=6 chars, no CHANGE_ME) in ${ENV_FILE}." >&2
-        exit 1
-    fi
-    if is_weak "$VNC_PW"; then
-        echo "ERROR: Set a strong VNC_PASSWORD (>=6 chars, no CHANGE_ME) in ${ENV_FILE}." >&2
-        exit 1
-    fi
-fi
-
 PROJECT_NAME="$(get_env_val COMPOSE_PROJECT_NAME)"; PROJECT_NAME="${PROJECT_NAME:-devbox-main}"
 BIND_HOST="$(get_env_val BIND_HOST)"; BIND_HOST="${BIND_HOST:-127.0.0.1}"
+ALLOW_LAN_ENV="$(get_env_val ALLOW_LAN_BIND)"
+if [[ "${ALLOW_LAN_BIND:-0}" == "1" || "$ALLOW_LAN_ENV" == "1" ]]; then
+    ALLOW_LAN=1
+fi
 TEST_BIND_ADDR="$BIND_HOST"
 [[ "$TEST_BIND_ADDR" == "0.0.0.0" || "$TEST_BIND_ADDR" == "::" ]] && TEST_BIND_ADDR="127.0.0.1"
 CODE_PORT="$(get_env_val CODE_SERVER_PORT)"; CODE_PORT="${CODE_PORT:-8080}"
@@ -110,6 +104,34 @@ case "$PROFILE" in
     lite|full) ;;
     *) echo "ERROR: --profile / DEV_INFRA_PROFILE must be 'lite' or 'full'." >&2; exit 1 ;;
 esac
+
+case "${BIND_HOST,,}" in
+    127.0.0.1|localhost|::1) ;;
+    *)
+        if [[ "$ALLOW_LAN" -ne 1 ]]; then
+            echo "ERROR: Refusing non-loopback BIND_HOST='${BIND_HOST}' (noVNC is unencrypted HTTP/WebSocket with 8-char VNC auth)." >&2
+            echo "       Keep BIND_HOST=127.0.0.1 in ${ENV_FILE}, or explicitly pass --allow-lan (or set ALLOW_LAN_BIND=1)." >&2
+            exit 1
+        fi
+        echo "[SECURITY WARNING] Non-loopback BIND_HOST='${BIND_HOST}' enabled via --allow-lan / ALLOW_LAN_BIND=1." >&2
+        echo "                   Front exposed ports with TLS / SSH tunnel / WireGuard; do not expose raw noVNC on untrusted networks." >&2
+        ;;
+esac
+
+if [[ "$CHECK_PORTS" -eq 0 ]]; then
+    if [[ "$PROFILE" != "lite" ]]; then
+        CODE_PW="$(get_env_val CODE_SERVER_PASSWORD)"
+        if is_weak "$CODE_PW"; then
+            echo "ERROR: Set a strong CODE_SERVER_PASSWORD (>=6 chars, no CHANGE_ME) in ${ENV_FILE}." >&2
+            exit 1
+        fi
+    fi
+    VNC_PW="$(get_env_val VNC_PASSWORD)"
+    if is_weak "$VNC_PW"; then
+        echo "ERROR: Set a strong VNC_PASSWORD (>=6 chars, no CHANGE_ME) in ${ENV_FILE}." >&2
+        exit 1
+    fi
+fi
 
 # 3. Host VPN / TUN detection (non-blocking advisory)
 if command -v ip >/dev/null 2>&1; then
@@ -212,9 +234,13 @@ resolve_port() {
     printf '  [CONFLICT] %-12s %s:%s -> %s\n' "$svc" "$BIND_HOST" "$desired" "$owner_desc"
 }
 
-resolve_port "code-server" "CODE_SERVER_PORT" "$CODE_PORT" CODE_PORT
-resolve_port "noVNC"       "NOVNC_PORT"       "$NOVNC_PORT" NOVNC_PORT
-resolve_port "OmniRoute"   "OMNIROUTE_PORT"   "$OMNI_PORT" OMNI_PORT
+if [[ "$PROFILE" == "lite" ]]; then
+    resolve_port "noVNC"       "NOVNC_PORT"       "$NOVNC_PORT" NOVNC_PORT
+else
+    resolve_port "code-server" "CODE_SERVER_PORT" "$CODE_PORT" CODE_PORT
+    resolve_port "noVNC"       "NOVNC_PORT"       "$NOVNC_PORT" NOVNC_PORT
+    resolve_port "OmniRoute"   "OMNIROUTE_PORT"   "$OMNI_PORT" OMNI_PORT
+fi
 
 if [[ "$CHECK_PORTS" -eq 1 ]]; then
     if [[ "$HAS_CONFLICT" -eq 1 ]]; then
@@ -236,15 +262,21 @@ fi
 mkdir -p "$WORKSPACE_DIR"
 
 COMPOSE_FILES=(-f docker-compose.yaml)
+if [[ "$PROFILE" == "lite" ]]; then
+    COMPOSE_FILES+=(-f docker-compose.lite.yaml)
+fi
 if [[ "$MODE" == "wslg" ]]; then
     COMPOSE_FILES+=(-f docker-compose.wslg.yaml)
 elif [[ "$MODE" == "x11" ]]; then
     export HOST_DISPLAY="${DISPLAY:-:0}"
+    echo "[SECURITY WARNING] --mode x11 shares the host X11 display socket and IPC namespace with the container." >&2
+    echo "                   For sensitive account logins or untrusted browsing, prefer '--mode headless' (isolated noVNC)." >&2
     if [[ ! -d /tmp/.X11-unix ]]; then
         echo "[run-env] WARNING: /tmp/.X11-unix not found on host; container will fall back to noVNC (:99)." >&2
     elif command -v xhost >/dev/null 2>&1; then
         xhost +local: >/dev/null 2>&1 || true
         echo "[run-env] X11 mode: forwarding host DISPLAY=${HOST_DISPLAY} (granted local access via 'xhost +local:')."
+        echo "          When finished, revoke local X11 grant on the host with: xhost -local:"
     else
         echo "[run-env] X11 mode: forwarding host DISPLAY=${HOST_DISPLAY} (install 'x11-xserver-utils' or run 'xhost +local:' if window is denied)."
     fi
@@ -256,6 +288,17 @@ fi
 export DEV_INFRA_PROFILE="$PROFILE"
 export DOCKER_BUILDKIT=1
 export COMPOSE_DOCKER_CLI_BUILD=1
+
+# 4b. CPU limit preflight: clamp CPUS to Docker daemon NCPU so hosts/VMs with <6 CPUs never fail startup
+DESIRED_CPUS="${CPUS:-$(get_env_val CPUS)}"
+DESIRED_CPUS="${DESIRED_CPUS:-6}"
+DOCKER_NCPU="$(docker info --format '{{.NCPU}}' 2>/dev/null | tr -d '[:space:]' || true)"
+if [[ "$DOCKER_NCPU" =~ ^[1-9][0-9]*$ && "$DESIRED_CPUS" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    if awk -v req="$DESIRED_CPUS" -v avail="$DOCKER_NCPU" 'BEGIN { exit !(req > avail) }'; then
+        export CPUS="$DOCKER_NCPU"
+        echo "[run-env] Notice: Configured CPUS=${DESIRED_CPUS} exceeds Docker daemon limit (${DOCKER_NCPU} CPUs available) -> auto-clamped CPUS=${DOCKER_NCPU} for this run."
+    fi
+fi
 
 # 5. Host DNS preflight (catches broken [::1]:53 / sleeping systemd-resolved on Ubuntu VMs before docker fails)
 if [[ "$NO_BUILD" -eq 0 ]] && command -v getent >/dev/null 2>&1; then

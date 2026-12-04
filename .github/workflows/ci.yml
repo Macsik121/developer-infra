@@ -52,7 +52,18 @@ jobs:
           sed -i 's/CHANGE_ME_STRONG_VNC_PASSWORD/CiTestVncPass99/' .env.ci
           for profile in lite full; do
             for overlay in docker-compose.wslg.yaml docker-compose.headless.yaml docker-compose.x11.yaml; do
-              DEV_INFRA_PROFILE="$profile" docker compose --env-file .env.ci -f docker-compose.yaml -f "$overlay" config >/dev/null
+              COMPOSE_ARGS=(-f docker-compose.yaml)
+              if [[ "$profile" == "lite" ]]; then
+                COMPOSE_ARGS+=(-f docker-compose.lite.yaml)
+              fi
+              COMPOSE_ARGS+=(-f "$overlay")
+              rendered="$(DEV_INFRA_PROFILE="$profile" docker compose --env-file .env.ci "${COMPOSE_ARGS[@]}" config)"
+              if [[ "$profile" == "lite" ]]; then
+                if printf '%s\n' "$rendered" | grep -Eq 'target:\s*(8080|20128)\b'; then
+                  echo "ERROR: lite profile must not publish code-server (8080) or OmniRoute (20128)" >&2
+                  exit 1
+                fi
+              fi
               echo "Validated compose: profile=${profile} overlay=${overlay}"
             done
           done
