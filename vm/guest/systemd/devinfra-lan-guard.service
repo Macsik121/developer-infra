@@ -1,0 +1,14 @@
+[Unit]
+Description=developer-infra Independent Host LAN Firewall Guard (DEVINFRA_VM_LAN_GUARD)
+After=network-online.target
+Wants=network-online.target
+Before=devinfra-vpn.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/devinfra-lan-guard.sh apply
+ExecReload=/usr/local/sbin/devinfra-lan-guard.sh apply
+
+[Install]
+WantedBy=multi-user.target

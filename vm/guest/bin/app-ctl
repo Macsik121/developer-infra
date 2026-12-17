@@ -1,0 +1,436 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# developer-infra v3.0 — Guest Seamless GUI Application Controller (`app-ctl`)
+# ==============================================================================
+# Runs strictly as unprivileged user `dev` (never root).
+# Launches and manages isolated GUI apps on the guest display (`:100` by default)
+# behind a pluggable transport seam (DEVINFRA_GUI_TRANSPORT=xpra).
+# ==============================================================================
+set -euo pipefail
+
+if [[ "$(id -u)" -eq 0 ]]; then
+  echo "ERROR: app-ctl must run as unprivileged user 'dev', never root." >&2
+  exit 1
+fi
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=${XDG_RUNTIME_DIR}/bus}"
+
+GUI_TRANSPORT="${DEVINFRA_GUI_TRANSPORT:-xpra}"
+XPRA_DISPLAY_NUM="${XPRA_DISPLAY_NUM:-100}"
+DISPLAY_TARGET=":${XPRA_DISPLAY_NUM}"
+STATE_DIR="${HOME}/.local/state/devinfra-app-ctl"
+PROFILES_ROOT="${HOME}/.waterfox-profiles"
+WATERFOX_BIN="${WATERFOX_BIN:-}"
+
+mkdir -p "$STATE_DIR" "$PROFILES_ROOT"
+chmod 0700 "$STATE_DIR" "$PROFILES_ROOT"
+
+resolve_waterfox_bin() {
+  if [[ -n "$WATERFOX_BIN" && -x "$WATERFOX_BIN" ]]; then
+    printf '%s' "$WATERFOX_BIN"
+    return 0
+  fi
+  local candidate
+  for candidate in /opt/waterfox/waterfox /usr/bin/waterfox /usr/local/bin/waterfox; do
+    if [[ -x "$candidate" ]]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  if command -v waterfox >/dev/null 2>&1; then
+    command -v waterfox
+    return 0
+  fi
+  return 1
+}
+
+usage() {
+  cat <<'EOF'
+Usage:
+  app-ctl launch <waterfox|terminal|app-name|/path/to/bin> [--profile <name>] [--url <url>] [-- <args...>]
+  app-ctl apps
+  app-ctl list
+  app-ctl stop <app> [--profile <name>]
+  app-ctl stop-all
+  app-ctl status
+EOF
+}
+
+validate_profile_name() {
+  local name="$1"
+  if [[ ! "$name" =~ ^[A-Za-z0-9._-]{1,48}$ ]]; then
+    echo "ERROR: Invalid profile name '${name}'. Allowed: [A-Za-z0-9._-] (1..48 chars)." >&2
+    exit 2
+  fi
+}
+
+validate_app_name() {
+  local name="$1"
+  if [[ ! "$name" =~ ^[A-Za-z0-9._/@+-]{1,128}$ ]] || [[ "$name" == *".."* ]]; then
+    echo "ERROR: Invalid app name '${name}'. Allowed: [A-Za-z0-9._/@+-] without '..'." >&2
+    exit 2
+  fi
+}
+
+sanitize_state_token() {
+  printf '%s' "$1" | tr '/:@+' '____'
+}
+
+resolve_custom_app() {
+  local app="$1"
+  local preset_file=""
+  if [[ "$app" != *"/"* ]]; then
+    if [[ -f "${HOME}/.config/devinfra/apps.d/${app}.conf" ]]; then
+      preset_file="${HOME}/.config/devinfra/apps.d/${app}.conf"
+    elif [[ -f "/etc/devinfra/apps.d/${app}.conf" ]]; then
+      preset_file="/etc/devinfra/apps.d/${app}.conf"
+    fi
+  fi
+
+  CUSTOM_BIN=""
+  CUSTOM_ARGS=()
+  if [[ -n "$preset_file" ]]; then
+    local bin_line args_line
+    bin_line="$(awk -F= '$1=="BIN" {sub(/^[^=]*=/, ""); print; exit}' "$preset_file" || true)"
+    args_line="$(awk -F= '$1=="ARGS" {sub(/^[^=]*=/, ""); print; exit}' "$preset_file" || true)"
+    if [[ -n "$bin_line" ]]; then
+      CUSTOM_BIN="$bin_line"
+    fi
+    if [[ -n "$args_line" ]]; then
+      read -r -a CUSTOM_ARGS <<< "$args_line"
+    fi
+  fi
+
+  if [[ -z "$CUSTOM_BIN" ]]; then
+    CUSTOM_BIN="$app"
+  fi
+
+  if [[ "$CUSTOM_BIN" == *"/"* ]]; then
+    [[ -x "$CUSTOM_BIN" ]] || return 1
+  else
+    CUSTOM_BIN="$(command -v "$CUSTOM_BIN" 2>/dev/null || true)"
+    [[ -n "$CUSTOM_BIN" && -x "$CUSTOM_BIN" ]] || return 1
+  fi
+  return 0
+}
+
+ensure_transport_ready() {
+  case "$GUI_TRANSPORT" in
+    xpra)
+      if ! command -v xpra >/dev/null 2>&1; then
+        echo "ERROR: xpra is not installed in guest yet. After VPN is up, run via vmadmin: sudo apt-get update && sudo apt-get install -y --no-install-recommends xpra xpra-x11 xserver-xorg-video-dummy" >&2
+        return 1
+      fi
+      local unit="xpra@${XPRA_DISPLAY_NUM}.service"
+      if ! systemctl --user is-active --quiet "$unit"; then
+        systemctl --user start "$unit"
+      fi
+      local sock="/tmp/.X11-unix/X${XPRA_DISPLAY_NUM}"
+      local i
+      for i in $(seq 1 40); do
+        if [[ -S "$sock" ]]; then
+          return 0
+        fi
+        sleep 0.25
+      done
+      echo "ERROR: Xpra display socket ${sock} did not become ready within 10s." >&2
+      return 1
+      ;;
+    *)
+      echo "ERROR: Unsupported DEVINFRA_GUI_TRANSPORT='${GUI_TRANSPORT}'." >&2
+      return 2
+      ;;
+  esac
+}
+
+prune_stale_state() {
+  local f pid
+  shopt -s nullglob
+  for f in "${STATE_DIR}"/*.meta; do
+    pid="$(awk -F= '$1=="PID" {print $2; exit}' "$f" || true)"
+    if [[ -z "$pid" ]] || ! kill -0 "$pid" 2>/dev/null; then
+      rm -f "$f"
+    fi
+  done
+  shopt -u nullglob
+}
+
+cmd_launch() {
+  local app="${1:-}"
+  shift || true
+  if [[ -z "$app" ]]; then
+    usage >&2
+    exit 2
+  fi
+
+  local profile="default"
+  local url=""
+  local -a extra_args=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --profile)
+        profile="${2:-}"
+        shift 2
+        ;;
+      --url)
+        url="${2:-}"
+        shift 2
+        ;;
+      --)
+        shift
+        extra_args=("$@")
+        break
+        ;;
+      *)
+        echo "ERROR: Unknown argument '$1'." >&2
+        exit 2
+        ;;
+    esac
+  done
+
+  validate_app_name "$app"
+  validate_profile_name "$profile"
+  ensure_transport_ready
+  prune_stale_state
+
+  local safe_app
+  safe_app="$(sanitize_state_token "$app")"
+  local key="${safe_app}__${profile}"
+  local meta_file="${STATE_DIR}/${key}.meta"
+  local log_file="${STATE_DIR}/${key}.log"
+
+  if [[ -f "$meta_file" ]]; then
+    local existing_pid
+    existing_pid="$(awk -F= '$1=="PID" {print $2; exit}' "$meta_file" || true)"
+    if [[ -n "$existing_pid" ]] && kill -0 "$existing_pid" 2>/dev/null; then
+      echo "ALREADY_RUNNING app=${app} profile=${profile} pid=${existing_pid} display=${DISPLAY_TARGET}"
+      return 0
+    fi
+    rm -f "$meta_file"
+  fi
+
+  local -a cmd=()
+  case "$app" in
+    waterfox)
+      local wf_bin
+      wf_bin="$(resolve_waterfox_bin || true)"
+      if [[ -z "$wf_bin" ]]; then
+        echo "ERROR: Waterfox binary not found. Run via vmadmin: sudo /usr/local/sbin/install-waterfox.sh" >&2
+        exit 1
+      fi
+      local profile_dir="${PROFILES_ROOT}/${profile}"
+      mkdir -p "$profile_dir"
+      chmod 0700 "$profile_dir"
+      cmd=("$wf_bin" "--no-remote" "--profile" "$profile_dir")
+      if [[ -n "$url" ]]; then
+        cmd+=("$url")
+      fi
+      if [[ ${#extra_args[@]} -gt 0 ]]; then
+        cmd+=("${extra_args[@]}")
+      fi
+      ;;
+    terminal)
+      cmd=("xterm" "-title" "Terminal (${profile})")
+      if [[ ${#extra_args[@]} -gt 0 ]]; then
+        cmd+=("${extra_args[@]}")
+      fi
+      ;;
+    *)
+      if ! resolve_custom_app "$app"; then
+        echo "ERROR: Application '${app}' not found in PATH or apps.d presets. Install it via vmadmin first." >&2
+        exit 1
+      fi
+      cmd=("$CUSTOM_BIN")
+      if [[ ${#CUSTOM_ARGS[@]} -gt 0 ]]; then
+        cmd+=("${CUSTOM_ARGS[@]}")
+      fi
+      if [[ ${#extra_args[@]} -gt 0 ]]; then
+        cmd+=("${extra_args[@]}")
+      fi
+      ;;
+  esac
+
+  DISPLAY="$DISPLAY_TARGET" \
+  MOZ_ENABLE_WAYLAND=0 \
+  GDK_BACKEND=x11 \
+  QT_QPA_PLATFORM=xcb \
+  ELECTRON_OZONE_PLATFORM_HINT=x11 \
+  nohup "${cmd[@]}" >"$log_file" 2>&1 </dev/null &
+  local pid=$!
+
+  cat >"$meta_file" <<EOF
+APP=${app}
+PROFILE=${profile}
+PID=${pid}
+DISPLAY=${DISPLAY_TARGET}
+STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+EOF
+
+  echo "LAUNCHED app=${app} profile=${profile} pid=${pid} display=${DISPLAY_TARGET}"
+}
+
+cmd_apps() {
+  printf '%-18s %-8s %-7s %-34s %s\n' "ALIAS" "SCOPE" "STATUS" "BINARY" "ARGS"
+  printf '%-18s %-8s %-7s %-34s %s\n' "------------------" "--------" "-------" "----------------------------------" "----"
+
+  local wf_bin wf_status
+  if wf_bin="$(resolve_waterfox_bin 2>/dev/null)"; then
+    wf_status="OK"
+  else
+    wf_bin="NOT_INSTALLED"
+    wf_status="MISSING"
+  fi
+  printf '%-18s %-8s %-7s %-34s %s\n' "waterfox" "builtin" "$wf_status" "$wf_bin" "--no-remote"
+
+  local xterm_bin xterm_status
+  xterm_bin="$(command -v xterm 2>/dev/null || echo "NOT_INSTALLED")"
+  xterm_status="MISSING"
+  [[ -x "$xterm_bin" ]] && xterm_status="OK"
+  printf '%-18s %-8s %-7s %-34s %s\n' "terminal" "builtin" "$xterm_status" "$xterm_bin" "-"
+
+  local -A seen=()
+  local dir scope f alias_name bin_val args_val resolved status_val
+  shopt -s nullglob
+  for scope in user system; do
+    if [[ "$scope" == "user" ]]; then
+      dir="${HOME}/.config/devinfra/apps.d"
+    else
+      dir="/etc/devinfra/apps.d"
+    fi
+    [[ -d "$dir" ]] || continue
+    for f in "${dir}"/*.conf; do
+      alias_name="$(basename "$f" .conf)"
+      [[ -n "${seen[$alias_name]:-}" ]] && continue
+      seen["$alias_name"]=1
+      bin_val="$(awk -F= '$1=="BIN" {sub(/^[^=]*=/, ""); print; exit}' "$f" || true)"
+      args_val="$(awk -F= '$1=="ARGS" {sub(/^[^=]*=/, ""); print; exit}' "$f" || true)"
+      status_val="MISSING"
+      if [[ -n "$bin_val" ]]; then
+        if [[ "$bin_val" == *"/"* ]]; then
+          [[ -x "$bin_val" ]] && status_val="OK"
+        else
+          resolved="$(command -v "$bin_val" 2>/dev/null || true)"
+          [[ -n "$resolved" && -x "$resolved" ]] && status_val="OK"
+        fi
+      fi
+      printf '%-18s %-8s %-7s %-34s %s\n' "$alias_name" "$scope" "$status_val" "${bin_val:-?}" "${args_val:--}"
+    done
+  done
+  shopt -u nullglob
+}
+
+cmd_list() {
+  prune_stale_state
+  local found=0
+  local f app profile pid disp started
+  shopt -s nullglob
+  for f in "${STATE_DIR}"/*.meta; do
+    found=1
+    app="$(awk -F= '$1=="APP" {print $2; exit}' "$f")"
+    profile="$(awk -F= '$1=="PROFILE" {print $2; exit}' "$f")"
+    pid="$(awk -F= '$1=="PID" {print $2; exit}' "$f")"
+    disp="$(awk -F= '$1=="DISPLAY" {print $2; exit}' "$f")"
+    started="$(awk -F= '$1=="STARTED_AT" {print $2; exit}' "$f")"
+    printf '%-16s profile=%-14s pid=%-7s display=%-5s started=%s\n' "$app" "$profile" "$pid" "$disp" "$started"
+  done
+  shopt -u nullglob
+  if [[ "$found" -eq 0 ]]; then
+    echo "No managed GUI applications running."
+  fi
+}
+
+stop_meta_file() {
+  local meta_file="$1"
+  local app profile pid
+  app="$(awk -F= '$1=="APP" {print $2; exit}' "$meta_file" || true)"
+  profile="$(awk -F= '$1=="PROFILE" {print $2; exit}' "$meta_file" || true)"
+  pid="$(awk -F= '$1=="PID" {print $2; exit}' "$meta_file" || true)"
+
+  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+    local i
+    for i in $(seq 1 20); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.2
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+    echo "STOPPED app=${app} profile=${profile} pid=${pid}"
+  fi
+  rm -f "$meta_file"
+}
+
+cmd_stop() {
+  local app="${1:-}"
+  shift || true
+  if [[ -z "$app" ]]; then
+    usage >&2
+    exit 2
+  fi
+  local profile="default"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --profile)
+        profile="${2:-}"
+        shift 2
+        ;;
+      *)
+        echo "ERROR: Unknown argument '$1'." >&2
+        exit 2
+        ;;
+    esac
+  done
+  validate_app_name "$app"
+  validate_profile_name "$profile"
+  local safe_app
+  safe_app="$(sanitize_state_token "$app")"
+  local meta_file="${STATE_DIR}/${safe_app}__${profile}.meta"
+  if [[ ! -f "$meta_file" ]]; then
+    echo "Not running: app=${app} profile=${profile}"
+    return 0
+  fi
+  stop_meta_file "$meta_file"
+}
+
+cmd_stop_all() {
+  prune_stale_state
+  local stopped=0
+  local f
+  shopt -s nullglob
+  for f in "${STATE_DIR}"/*.meta; do
+    stop_meta_file "$f"
+    stopped=1
+  done
+  shopt -u nullglob
+  if [[ "$stopped" -eq 0 ]]; then
+    echo "No managed GUI applications were running."
+  fi
+}
+
+cmd_status() {
+  echo "transport=${GUI_TRANSPORT} display=${DISPLAY_TARGET}"
+  systemctl --user is-active "xpra@${XPRA_DISPLAY_NUM}.service" || true
+  cmd_list
+}
+
+subcmd="${1:-}"
+shift || true
+case "$subcmd" in
+  launch)   cmd_launch "$@" ;;
+  apps)     cmd_apps ;;
+  list)     cmd_list ;;
+  stop)     cmd_stop "$@" ;;
+  stop-all) cmd_stop_all ;;
+  status)   cmd_status ;;
+  -h|--help|"")
+    usage
+    [[ -n "$subcmd" ]] || exit 2
+    ;;
+  *)
+    echo "ERROR: Unknown command '${subcmd}'." >&2
+    usage >&2
+    exit 2
+    ;;
+esac

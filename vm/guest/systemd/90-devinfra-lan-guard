@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# networkd-dispatcher hook: refresh DEVINFRA_VM_LAN_GUARD whenever an interface
+# becomes routable (DHCP renewal, Hyper-V Default Switch gateway rotation, or
+# sing-tun up/down transition).
+set -euo pipefail
+
+if [[ -x /usr/local/sbin/devinfra-lan-guard.sh ]]; then
+  /usr/local/sbin/devinfra-lan-guard.sh apply || true
+fi

@@ -1,397 +1,277 @@
-<#
-.SYNOPSIS
-    Preflight, port-conflict diagnostics & launch script for Windows (Docker Desktop WSL2/WSLg or Hyper-V) (D1, D2, D9, Patch v2.1).
-
-.EXAMPLE
-    .\run-env.ps1
-    .\run-env.ps1 -Profile lite -AutoPort
-    .\run-env.ps1 -Profile full -AutoPort
-    .\run-env.ps1 -Profile lite -LocalBuild -AutoPort
-    .\run-env.ps1 -CheckPorts
-    .\run-env.ps1 -AutoPort -NoBuild
-    .\run-env.ps1 -Mode headless
-    .\run-env.ps1 -EnvFile .env.project2 -Detach
-#>
-
+# ==============================================================================
+# developer-infra v3.0 - Windows 11 Pro Hyper-V VM Lifecycle CLI (run-env.ps1)
+# ==============================================================================
+# Pure 7-bit ASCII (ST-7) for full Windows PowerShell 5.1/7+ compatibility.
+# ==============================================================================
 [CmdletBinding()]
 param(
-    [ValidateSet("wslg", "headless")]
-    [string]$Mode = "wslg",
+    [Parameter(Position = 0)]
+    [ValidateSet("", "init", "up", "down", "status", "shell", "console", "snap", "rollback", "sync-guest", "destroy", "help")]
+    [string]$Command = "",
 
-    [ValidateSet("", "lite", "full")]
-    [string]$Profile = "",
+    [Parameter(Position = 1)]
+    [string]$Target = "",
 
-    [string]$EnvFile = ".env",
-    [switch]$Detach,
-    [switch]$LocalBuild,
-    [switch]$NoBuild,
-    [switch]$CheckPorts,
-    [switch]$AutoPort,
-    [switch]$AllowLan,
-    [Alias("h")]
-    [switch]$Help
+    [switch]$Preflight,
+    [switch]$Live,
+    [switch]$Force,
+    [switch]$Admin
 )
 
+Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
-try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 
-if ($Help) {
-    Write-Host @"
-Usage: .\run-env.ps1 [OPTIONS]
+$RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $RepoRoot "vm\host\lib-common.ps1")
+. (Join-Path $RepoRoot "vm\host\lib-image.ps1")
+. (Join-Path $RepoRoot "vm\host\lib-hyperv.ps1")
 
-Options:
-  -Mode <wslg|headless>    Display mode (default: wslg for Docker Desktop WSL2; use headless for Hyper-V)
-  -Profile <lite|full>     Image profile: 'lite' (fast VPN + Chromium) or 'full' (IDE + AI stack; default from .env or full)
-  -EnvFile <path>          Path to .env file (default: .env)
-  -CheckPorts              Inspect host port availability / owners & host VPN status, then exit
-  -AutoPort                Automatically increment (+1) conflicting host ports until free
-  -AllowLan                Explicitly permit non-loopback BIND_HOST (e.g. 0.0.0.0); blocked by default
-  -Detach                  Start container without attaching an interactive shell
-  -LocalBuild              Force local Docker BuildKit build (--build) instead of pulling pre-built GHCR image
-  -NoBuild                 Skip registry pull and --build (start already-cached image)
-  -Help, -h                Show this help
-"@
+function Show-Usage {
+    @"
+developer-infra v3.0 (Hyper-V VM-First - Stage 1 lite)
+
+Usage:
+  .\run-env.ps1 -Preflight            One-time Admin check + add user to Hyper-V Administrators
+  .\run-env.ps1 init                  Download Ubuntu 24.04 Cloud Image, build seed.iso, create Gen2 VM & clean-base snapshot
+  .\run-env.ps1 up                    Start VM and wait for KVP IP + SSH readiness
+  .\run-env.ps1 down                  Gracefully shut down VM
+  .\run-env.ps1 status                Show VM state, IP, memory, and checkpoints
+  .\run-env.ps1 shell [-Admin]        Open interactive SSH shell as 'dev' (default, no sudo) or 'vmadmin' (-Admin)
+  .\run-env.ps1 console               Attach to Hyper-V COM1 serial console (Ctrl+] to detach)
+  .\run-env.ps1 snap [name] [-Live]   Create clean offline checkpoint (default) or live checkpoint
+  .\run-env.ps1 rollback <name>       Restore checkpoint, resync clock (chronyc), restart ubuntu-vpn
+  .\run-env.ps1 sync-guest            Sync updated vm/guest scripts & systemd units into running VM (via vmadmin)
+  .\run-env.ps1 destroy [-Force]      Remove Hyper-V VM and VHDX (keeps cached image & keys)
+
+Companion CLIs:
+  .\app-ctl.ps1 waterfox [-Profile p] [-Url u] [-Clipboard]
+  .\vpn-ctl.ps1 setup | status | list | select <id> | strict | direct | diag
+  .\diag-env.ps1
+"@ | Write-Host
+}
+
+$Config = Get-DevVmConfig -RepoRoot $RepoRoot
+$Paths  = Get-DevVmPaths -Config $Config
+$VmName = $Config["VM_NAME"]
+
+if ($Preflight) {
+    Invoke-HyperVPreflight -Config $Config -Paths $Paths
     exit 0
 }
 
-# 1. Preflight: Docker & Compose v2
-if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
-    Write-Error "Docker CLI not found. Install Docker Desktop first."
-    exit 1
+if ([string]::IsNullOrWhiteSpace($Command) -or $Command -eq "help") {
+    Show-Usage
+    exit 0
 }
 
-& docker info *> $null
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "Docker daemon is not running. Start Docker Desktop and try again."
-    exit 1
-}
+switch ($Command) {
+    "init" {
+        Assert-HyperVAccess
+        Ensure-DevVmKeys -Paths $Paths
 
-& docker compose version *> $null
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "Docker Compose v2 is required."
-    exit 1
-}
+        $qcow2 = Get-UbuntuCloudImage -Config $Config -Paths $Paths
+        Convert-Qcow2ToVhdx -Qcow2Path $qcow2 -VhdxPath $Paths.VhdxPath -Paths $Paths -DiskSizeGb ([int]$Config["VM_DISK_SIZE_GB"])
+        New-CloudInitSeedIso -RepoRoot $RepoRoot -Config $Config -Paths $Paths
+        New-DevHyperVGuest -Config $Config -Paths $Paths
 
-# 2. Preflight: .env & strong mandatory passwords (D9)
-if (-not (Test-Path -LiteralPath $EnvFile)) {
-    Write-Error "File '$EnvFile' not found. Run: Copy-Item .env.example $EnvFile"
-    exit 1
-}
+        Start-DevVm -VmName $VmName
+        Write-Info "Waiting for Hyper-V KVP IP and first-boot SSH (may take 1-2 minutes)..."
+        $ip = Get-DevVmIp -VmName $VmName -TimeoutSec 180
+        Write-Ok "Guest IP discovered: $ip"
 
-$envMap = @{}
-foreach ($line in Get-Content -LiteralPath $EnvFile) {
-    $trimmed = $line.Trim()
-    if ([string]::IsNullOrEmpty($trimmed) -or $trimmed.StartsWith("#")) { continue }
-    $idx = $trimmed.IndexOf("=")
-    if ($idx -gt 0) {
-        $k = $trimmed.Substring(0, $idx).Trim()
-        $v = $trimmed.Substring($idx + 1).Trim().Trim("'`"")
-        $envMap[$k] = $v
-    }
-}
-
-function Test-WeakPassword([string]$Value) {
-    if ([string]::IsNullOrWhiteSpace($Value) -or $Value.Length -lt 6) { return $true }
-    $lower = $Value.ToLowerInvariant()
-    if ($lower.StartsWith("change_me") -or $lower -in @("devpassword123", "password", "123456", "12345678", "admin")) {
-        return $true
-    }
-    return $false
-}
-
-$projectName = if ($envMap["COMPOSE_PROJECT_NAME"]) { $envMap["COMPOSE_PROJECT_NAME"] } else { "devbox-main" }
-$bindHost = if ($envMap["BIND_HOST"]) { $envMap["BIND_HOST"] } else { "127.0.0.1" }
-$allowLanEnabled = $AllowLan -or ($envMap["ALLOW_LAN_BIND"] -eq "1") -or ($env:ALLOW_LAN_BIND -eq "1")
-$testBindAddr = if ($bindHost -eq "0.0.0.0" -or $bindHost -eq "::") { "127.0.0.1" } else { $bindHost }
-$codePort = 8080
-if ($envMap["CODE_SERVER_PORT"]) { $codePort = [int]$envMap["CODE_SERVER_PORT"] }
-$novncPort = 6901
-if ($envMap["NOVNC_PORT"]) { $novncPort = [int]$envMap["NOVNC_PORT"] }
-$omniPort = 20128
-if ($envMap["OMNIROUTE_PORT"]) { $omniPort = [int]$envMap["OMNIROUTE_PORT"] }
-$workspaceDir = if ($envMap["WORKSPACE_DIR"]) { $envMap["WORKSPACE_DIR"] } else { "./workspace" }
-$imageRepo = if ($envMap["DEV_INFRA_IMAGE"]) { $envMap["DEV_INFRA_IMAGE"] } else { "ghcr.io/macsik121/developer-infra" }
-$buildProfile = $Profile
-if ([string]::IsNullOrWhiteSpace($buildProfile)) {
-    if ($envMap["DEV_INFRA_PROFILE"]) { $buildProfile = $envMap["DEV_INFRA_PROFILE"].ToLowerInvariant() }
-    else { $buildProfile = "full" }
-}
-if ($buildProfile -notin @("lite", "full")) {
-    Write-Error "Invalid DEV_INFRA_PROFILE '$buildProfile'. Expected 'lite' or 'full'."
-    exit 1
-}
-
-if ($bindHost.ToLowerInvariant() -notin @("127.0.0.1", "localhost", "::1")) {
-    if (-not $allowLanEnabled) {
-        Write-Error "Refusing non-loopback BIND_HOST='$bindHost' (noVNC is unencrypted HTTP/WebSocket with 8-char VNC auth). Keep BIND_HOST=127.0.0.1 in $EnvFile, or explicitly pass -AllowLan (or set ALLOW_LAN_BIND=1)."
-        exit 1
-    }
-    Write-Host "[SECURITY WARNING] Non-loopback BIND_HOST='$bindHost' enabled via -AllowLan / ALLOW_LAN_BIND=1." -ForegroundColor Yellow
-    Write-Host "                   Front exposed ports with TLS / SSH tunnel / WireGuard; do not expose raw noVNC on untrusted networks." -ForegroundColor DarkYellow
-}
-
-if (-not $CheckPorts) {
-    if ($buildProfile -ne "lite") {
-        if (Test-WeakPassword $envMap["CODE_SERVER_PASSWORD"]) {
-            Write-Error "Set a strong CODE_SERVER_PASSWORD (>=6 chars, no CHANGE_ME) in $EnvFile."
-            exit 1
+        Wait-VmSshReady -Ip $ip -User "vmadmin" -KeyPath $Paths.AdminKeyPath -KnownHostsPath $Paths.KnownHostsPath -TimeoutSec 240
+        Write-Info "Waiting for cloud-init provisioning (Xpra 6.x, Waterfox, zram, LAN guard)..."
+        $ciRc = Invoke-VmSsh -Ip $ip -User "vmadmin" -KeyPath $Paths.AdminKeyPath -KnownHostsPath $Paths.KnownHostsPath -RemoteCommand "cloud-init status --wait"
+        if ($ciRc -eq 2) {
+            Write-WarnMsg "cloud-init completed with recoverable warnings (exit code 2). Inspect via '.\diag-env.ps1' if needed."
+        } elseif ($ciRc -ne 0) {
+            throw "cloud-init exited with code $ciRc. Inspect logs via '.\run-env.ps1 console' or '.\diag-env.ps1'."
         }
-    }
-    if (Test-WeakPassword $envMap["VNC_PASSWORD"]) {
-        Write-Error "Set a strong VNC_PASSWORD (>=6 chars, no CHANGE_ME) in $EnvFile."
-        exit 1
-    }
-}
 
-# 3. Host VPN / TUN detection (non-blocking advisory)
-try {
-    $vpnAdapters = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
-        $_.Status -eq "Up" -and (
-            $_.InterfaceDescription -match "Wintun|TUN|WireGuard|TAP|sing-box|Clash|v2ray|Nekoray|Amnezia|OpenVPN|Hiddify" -or
-            $_.Name -match "tun|wg|sing|vpn|nekobox|hiddify|clash"
+        Write-Info "Verifying privilege boundary: 'dev' must have zero sudo..."
+        $devSudoRc = Invoke-VmSsh -Ip $ip -User "dev" -KeyPath $Paths.DevKeyPath -KnownHostsPath $Paths.KnownHostsPath -RemoteCommand "sudo -n true" -Quiet
+        if ($devSudoRc -eq 0) {
+            throw "SECURITY CHECK FAILED: unprivileged user 'dev' unexpectedly succeeded running 'sudo -n true'!"
+        }
+        Write-Ok "Privilege boundary verified: 'dev' has no sudo."
+
+        Stop-DevVm -VmName $VmName
+        Eject-SeedIso -VmName $VmName
+        Checkpoint-VM -Name $VmName -SnapshotName "clean-base"
+        Write-Ok "Created clean offline zero-secret checkpoint 'clean-base'."
+
+        Start-DevVm -VmName $VmName
+        $ip2 = Get-DevVmIp -VmName $VmName -TimeoutSec 120
+        Wait-VmSshReady -Ip $ip2 -User "dev" -KeyPath $Paths.DevKeyPath -KnownHostsPath $Paths.KnownHostsPath -TimeoutSec 120
+
+        Write-Ok "VM '$VmName' is READY at $ip2."
+        Write-Info "Next steps:"
+        Write-Host "  1) Configure VPN:   .\vpn-ctl.ps1 setup"
+        Write-Host "  2) Launch browser:  .\app-ctl.ps1 waterfox"
+        Write-Host "  3) Open shell:      .\run-env.ps1 shell"
+    }
+
+    "up" {
+        Start-DevVm -VmName $VmName
+        $ip = Get-DevVmIp -VmName $VmName -TimeoutSec 120
+        Wait-VmSshReady -Ip $ip -User "dev" -KeyPath $Paths.DevKeyPath -KnownHostsPath $Paths.KnownHostsPath -TimeoutSec 120
+        Write-Ok "VM '$VmName' is Running and SSH-ready at $ip."
+    }
+
+    "down" {
+        Stop-DevVm -VmName $VmName
+    }
+
+    "status" {
+        Assert-HyperVAccess
+        $vm = Get-VM -Name $VmName -ErrorAction SilentlyContinue
+        if (-not $vm) {
+            Write-WarnMsg "VM '$VmName' does not exist yet. Run '.\run-env.ps1 init'."
+            exit 0
+        }
+        $ip = "(offline)"
+        if ($vm.State -eq "Running") {
+            try { $ip = Get-DevVmIp -VmName $VmName -TimeoutSec 5 } catch { $ip = "(waiting KVP)" }
+        }
+        $memMb = [math]::Round($vm.MemoryAssigned / 1MB)
+        $snaps = @(Get-VMSnapshot -VMName $VmName -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+        Write-Host "VM Name:      $($vm.Name)"
+        Write-Host "State:        $($vm.State)"
+        Write-Host "IP Address:   $ip"
+        Write-Host "Assigned RAM: ${memMb} MB (Dynamic $($Config['VM_RAM_MIN_MB'])-$($Config['VM_RAM_MAX_MB']) MB)"
+        Write-Host "Checkpoints:  $(if ($snaps.Count -gt 0) { $snaps -join ', ' } else { 'none' })"
+    }
+
+    "shell" {
+        Assert-HyperVAccess
+        Start-DevVm -VmName $VmName
+        $ip = Get-DevVmIp -VmName $VmName -TimeoutSec 90
+        $sshUser = if ($Admin) { "vmadmin" } else { "dev" }
+        $sshKey  = if ($Admin) { $Paths.AdminKeyPath } else { $Paths.DevKeyPath }
+        Write-Info "Connecting to interactive shell ${sshUser}@${ip}..."
+        $rc = Invoke-VmSsh -Ip $ip -User $sshUser -KeyPath $sshKey -KnownHostsPath $Paths.KnownHostsPath -Interactive
+        exit $rc
+    }
+
+    "console" {
+        Assert-HyperVAccess
+        Connect-DevVmCom1 -PipePath $Config["VM_COM1_PIPE"]
+    }
+
+    "snap" {
+        $snapName = if ([string]::IsNullOrWhiteSpace($Target)) {
+            "manual-" + ([DateTime]::UtcNow.ToString("yyyyMMdd-HHmmss"))
+        } else {
+            $Target
+        }
+        New-DevVmSnapshot -VmName $VmName -SnapshotName $snapName -Live:$Live
+    }
+
+    "rollback" {
+        if ([string]::IsNullOrWhiteSpace($Target)) {
+            throw "Specify checkpoint name: .\run-env.ps1 rollback <name> (e.g. clean-base)"
+        }
+        Restore-DevVmSnapshot -Config $Config -Paths $Paths -SnapshotName $Target
+    }
+
+    "sync-guest" {
+        Assert-HyperVAccess
+        Start-DevVm -VmName $VmName
+        $ip = Get-DevVmIp -VmName $VmName -TimeoutSec 90
+        Wait-VmSshReady -Ip $ip -User "vmadmin" -KeyPath $Paths.AdminKeyPath -KnownHostsPath $Paths.KnownHostsPath -TimeoutSec 120
+
+        $guestRoot = Join-Path $RepoRoot "vm\guest"
+        $syncManifest = @(
+            @{ src = "bin\devinfra-lan-guard.sh";         dst = "/usr/local/sbin/devinfra-lan-guard.sh";                   mode = "0755" }
+            @{ src = "bin\app-ctl";                       dst = "/usr/local/bin/app-ctl";                                  mode = "0755" }
+            @{ src = "bin\devinfra-app-install.sh";       dst = "/usr/local/sbin/devinfra-app-install.sh";                 mode = "0755" }
+            @{ src = "bin\install-waterfox.sh";           dst = "/usr/local/sbin/install-waterfox.sh";                     mode = "0755" }
+            @{ src = "bin\sync-exit-tz.sh";               dst = "/usr/local/sbin/sync-exit-tz.sh";                         mode = "0755" }
+            @{ src = "systemd\devinfra-lan-guard.service";dst = "/etc/systemd/system/devinfra-lan-guard.service";          mode = "0644" }
+            @{ src = "systemd\90-devinfra-lan-guard";     dst = "/etc/networkd-dispatcher/routable.d/90-devinfra-lan-guard"; mode = "0755" }
+            @{ src = "systemd\xpra@.service";             dst = "/etc/systemd/user/xpra@.service";                         mode = "0644" }
+            @{ src = "waterfox\policies.balanced.json";   dst = "/etc/devinfra/waterfox/policies.balanced.json";           mode = "0644" }
+            @{ src = "waterfox\policies.strict-rfp.json"; dst = "/etc/devinfra/waterfox/policies.strict-rfp.json";         mode = "0644" }
         )
-    }
-    if ($vpnAdapters) {
-        $names = ($vpnAdapters | ForEach-Object { $_.Name }) -join ", "
-        Write-Host "[run-env] Notice: Active host VPN/TUN detected ($names)." -ForegroundColor Yellow
-        Write-Host "          Container uses its own isolated sing-box TUN (MTU 1280 + TCP pre-probe)." -ForegroundColor DarkYellow
-        Write-Host "          Tip: if upstream blocks double-VPN, switch via .\vpn-ctl.ps1 proxy or .\vpn-ctl.ps1 direct." -ForegroundColor DarkYellow
-    }
-} catch {}
 
-# 4. Port preflight & developer-infra ownership lookup
-function Get-ManagedContainers {
-    $list = @()
-    try {
-        $raw = & docker ps --filter 'label=dev.infra.managed=true' --format '{{.Names}}|{{.Labels}}|{{.Ports}}' 2>$null
-        foreach ($row in $raw) {
-            if ([string]::IsNullOrWhiteSpace($row)) { continue }
-            $parts = $row -split '\|', 3
-            if ($parts.Count -eq 3) {
-                $proj = ""
-                if ($parts[1] -match 'dev\.infra\.project=([^,]+)') {
-                    $proj = $Matches[1]
-                }
-                $list += [PSCustomObject]@{ Name = $parts[0]; Project = $proj; Ports = $parts[2] }
+        $payloadItems = @()
+        foreach ($item in $syncManifest) {
+            $fullSrc = Join-Path $guestRoot $item.src
+            $payloadItems += @{
+                dst  = $item.dst
+                mode = $item.mode
+                b64  = Read-GuestFileBase64 -FilePath $fullSrc
             }
         }
-    } catch {}
-    return $list
-}
+        $payloadJson = ($payloadItems | ConvertTo-Json -Compress -Depth 4)
 
-function Test-PortBind([string]$Addr, [int]$Port) {
-    $ipObj = [System.Net.IPAddress]::Loopback
-    try { $ipObj = [System.Net.IPAddress]::Parse($Addr) } catch {}
-    $listener = New-Object System.Net.Sockets.TcpListener($ipObj, $Port)
-    try {
-        $listener.Start()
-        $listener.Stop()
-        return @{ Ok = $true; Err = ""; Code = 0 }
-    } catch {
-        try { $listener.Stop() } catch {}
-        $errCode = 0
-        $ex = $_.Exception
-        if ($ex -is [System.Net.Sockets.SocketException]) {
-            $errCode = $ex.ErrorCode
-        } elseif ($ex.InnerException -is [System.Net.Sockets.SocketException]) {
-            $errCode = $ex.InnerException.ErrorCode
-        }
-        return @{ Ok = $false; Err = $ex.Message; Code = $errCode }
-    }
-}
+        $pySync = @'
+import base64, json, os, pathlib, pwd, subprocess, sys
 
-function Get-PortOwner([int]$Port, [string]$ErrText, [int]$ErrCode, [string]$CurrentProject, $ManagedList) {
-    foreach ($c in $ManagedList) {
-        if ($c.Ports -match (":" + $Port + "->")) {
-            if ($c.Project -eq $CurrentProject) {
-                return @{ IsOwn = $true; Desc = "own developer-infra container ($($c.Name))" }
-            }
-            return @{ IsOwn = $false; Desc = "developer-infra instance '$($c.Project)' ($($c.Name))" }
-        }
-    }
+items = json.loads(sys.stdin.read())
+for it in items:
+    dst = pathlib.Path(it["dst"])
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    data = base64.b64decode(it["b64"])
+    dst.write_bytes(data)
+    os.chown(dst, 0, 0)
+    os.chmod(dst, int(it["mode"], 8))
+    print(f"SYNCED {it['mode']} {dst}")
 
-    try {
-        $conns = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
-        if ($conns) {
-            $ownerPid = ($conns | Select-Object -First 1).OwningProcess
-            $proc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
-            if ($proc) {
-                return @{ IsOwn = $false; Desc = "process '$($proc.ProcessName)' (PID $ownerPid)" }
-            }
-            return @{ IsOwn = $false; Desc = "PID $ownerPid" }
-        }
-    } catch {}
-
-    if ($ErrCode -eq 10013 -or $ErrText -match "access permissions|forbidden|10013") {
-        return @{ IsOwn = $false; Desc = "Windows Hyper-V / WinNAT excluded port range (WSAEACCES 10013)" }
-    }
-    return @{ IsOwn = $false; Desc = "port busy or reserved ($ErrText)" }
-}
-
-$managed = @(Get-ManagedContainers)
-$chosenPorts = New-Object 'System.Collections.Generic.HashSet[int]'
-if ($buildProfile -eq "lite") {
-    $portSpecs = @(
-        @{ Service = "noVNC"; EnvKey = "NOVNC_PORT"; Port = $novncPort }
-    )
-} else {
-    $portSpecs = @(
-        @{ Service = "code-server"; EnvKey = "CODE_SERVER_PORT"; Port = $codePort },
-        @{ Service = "noVNC";       EnvKey = "NOVNC_PORT";       Port = $novncPort },
-        @{ Service = "OmniRoute";   EnvKey = "OMNIROUTE_PORT";   Port = $omniPort }
-    )
-}
-
-$hasConflict = $false
-$resolvedMap = @{}
-
-foreach ($spec in $portSpecs) {
-    $svc = $spec.Service
-    $key = $spec.EnvKey
-    $desired = [int]$spec.Port
-    $probe = Test-PortBind -Addr $testBindAddr -Port $desired
-
-    if ($probe.Ok -and (-not $chosenPorts.Contains($desired))) {
-        [void]$chosenPorts.Add($desired)
-        $resolvedMap[$key] = $desired
-        if ($CheckPorts) {
-            Write-Host ("  [FREE]     {0,-12} {1}:{2}" -f $svc, $bindHost, $desired) -ForegroundColor Green
-        }
-        continue
-    }
-
-    $owner = Get-PortOwner -Port $desired -ErrText $probe.Err -ErrCode $probe.Code -CurrentProject $projectName -ManagedList $managed
-    if ($owner.IsOwn -and (-not $chosenPorts.Contains($desired))) {
-        [void]$chosenPorts.Add($desired)
-        $resolvedMap[$key] = $desired
-        if ($CheckPorts) {
-            Write-Host ("  [OWN]      {0,-12} {1}:{2} -> {3}" -f $svc, $bindHost, $desired, $owner.Desc) -ForegroundColor Cyan
-        }
-        continue
-    }
-
-    if ($AutoPort -and (-not $CheckPorts)) {
-        $found = 0
-        for ($candidate = $desired + 1; $candidate -le ($desired + 100); $candidate++) {
-            if ($candidate -gt 65535 -or $chosenPorts.Contains($candidate)) { continue }
-            $candProbe = Test-PortBind -Addr $testBindAddr -Port $candidate
-            if ($candProbe.Ok) {
-                $found = $candidate
+# P0-2: Ensure root-owned /etc/devinfra/xpra.env exists; safely migrate valid clipboard opt-in if present
+sys_xpra_env = pathlib.Path("/etc/devinfra/xpra.env")
+old_dev_env = pathlib.Path("/home/dev/.config/devinfra/xpra.env")
+if not sys_xpra_env.exists():
+    clip_flag = "--clipboard=no"
+    if old_dev_env.is_file():
+        for raw in old_dev_env.read_text(errors="ignore").splitlines():
+            if raw.strip() == "XPRA_CLIPBOARD_FLAG=--clipboard=yes":
+                clip_flag = "--clipboard=yes"
                 break
+    sys_xpra_env.parent.mkdir(parents=True, exist_ok=True)
+    sys_xpra_env.write_text(
+        "# Managed by vmadmin (root:root 0644) - unprivileged dev cannot modify server flags.\n"
+        f"XPRA_CLIPBOARD_FLAG={clip_flag}\n"
+    )
+    os.chown(sys_xpra_env, 0, 0)
+    os.chmod(sys_xpra_env, 0o644)
+    print(f"CREATED {sys_xpra_env} ({clip_flag})")
+
+subprocess.run(["systemctl", "daemon-reload"], check=False)
+subprocess.run(["/usr/local/sbin/devinfra-lan-guard.sh", "apply"], check=True)
+try:
+    dev_uid = pwd.getpwnam("dev").pw_uid
+    rdir = f"/run/user/{dev_uid}"
+    if os.path.isdir(rdir):
+        subprocess.run(
+            ["runuser", "-u", "dev", "--", "env", f"XDG_RUNTIME_DIR={rdir}",
+             f"DBUS_SESSION_BUS_ADDRESS=unix:path={rdir}/bus",
+             "systemctl", "--user", "daemon-reload"],
+            check=False,
+        )
+except KeyError:
+    pass
+print("SYNC_GUEST_OK")
+'@
+        $pyB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($pySync.Replace("`r`n", "`n")))
+        Write-Info "Syncing vm/guest scripts & systemd units into VM '$VmName' ($ip)..."
+        $rc = Invoke-VmSsh -Ip $ip -User "vmadmin" -KeyPath $Paths.AdminKeyPath -KnownHostsPath $Paths.KnownHostsPath `
+            -RemoteCommand "sudo python3 -c 'import base64,sys; exec(base64.b64decode(sys.argv[1]))' '$pyB64'" `
+            -StdinText ($payloadJson + "`n")
+        if ($rc -ne 0) {
+            throw "sync-guest failed (exit=$rc)."
+        }
+        Write-Ok "Guest scripts, LAN guard, and systemd units synced cleanly. Restart xpra@100.service or reboot VM to apply updated Xpra unit."
+    }
+
+    "destroy" {
+        if (-not $Force) {
+            $confirm = Read-Host "Destroy VM '$VmName' and delete its VHDX + checkpoints? Type 'yes' to confirm"
+            if ($confirm -ne "yes") {
+                Write-Info "Aborted."
+                exit 0
             }
         }
-        if ($found -gt 0) {
-            [void]$chosenPorts.Add($found)
-            $resolvedMap[$key] = $found
-            [Environment]::SetEnvironmentVariable($key, "$found", "Process")
-            Write-Host ("[run-env] Port conflict on {0}:{1} ({2}) -> auto-shifted {3} to {4}" -f $bindHost, $desired, $owner.Desc, $key, $found) -ForegroundColor Yellow
-            continue
-        }
+        Remove-DevVm -Config $Config -Paths $Paths
     }
-
-    $hasConflict = $true
-    $resolvedMap[$key] = $desired
-    Write-Host ("  [CONFLICT] {0,-12} {1}:{2} -> {3}" -f $svc, $bindHost, $desired, $owner.Desc) -ForegroundColor Red
-}
-
-if ($CheckPorts) {
-    if ($hasConflict) {
-        Write-Host ""
-        Write-Host "Fix: run '.\run-env.ps1 -AutoPort' or update conflicting ports in $EnvFile." -ForegroundColor Yellow
-        exit 1
-    }
-    Write-Host ""
-    Write-Host "All configured host ports are ready for project '$projectName'." -ForegroundColor Green
-    exit 0
-}
-
-if ($hasConflict) {
-    Write-Host ""
-    Write-Error "Host port conflict detected. Re-run with '.\run-env.ps1 -AutoPort' or change ports in $EnvFile."
-    exit 1
-}
-
-if ($resolvedMap.ContainsKey("CODE_SERVER_PORT")) { $codePort = $resolvedMap["CODE_SERVER_PORT"] }
-if ($resolvedMap.ContainsKey("NOVNC_PORT")) { $novncPort = $resolvedMap["NOVNC_PORT"] }
-if ($resolvedMap.ContainsKey("OMNIROUTE_PORT")) { $omniPort = $resolvedMap["OMNIROUTE_PORT"] }
-
-if (-not (Test-Path -LiteralPath $workspaceDir)) {
-    New-Item -ItemType Directory -Path $workspaceDir -Force | Out-Null
-}
-
-$overlay = if ($Mode -eq "wslg") { "docker-compose.wslg.yaml" } else { "docker-compose.headless.yaml" }
-$composeArgs = @("compose", "--env-file", $EnvFile, "-f", "docker-compose.yaml")
-if ($buildProfile -eq "lite") {
-    $composeArgs += @("-f", "docker-compose.lite.yaml")
-}
-$composeArgs += @("-f", $overlay)
-
-[Environment]::SetEnvironmentVariable("DEV_INFRA_PROFILE", $buildProfile, "Process")
-[Environment]::SetEnvironmentVariable("DOCKER_BUILDKIT", "1", "Process")
-[Environment]::SetEnvironmentVariable("COMPOSE_DOCKER_CLI_BUILD", "1", "Process")
-
-# 4b. CPU limit preflight: clamp CPUS to Docker daemon NCPU so hosts/VMs with <6 CPUs never fail startup
-$desiredCpusRaw = if ($env:CPUS) { $env:CPUS } elseif ($envMap["CPUS"]) { $envMap["CPUS"] } else { "6" }
-$dockerNcpuRaw = (& docker info --format '{{.NCPU}}' 2>$null | Select-Object -First 1)
-$dockerNcpu = 0
-$desiredCpus = 0.0
-if (
-    $dockerNcpuRaw -and
-    [int]::TryParse($dockerNcpuRaw.Trim(), [ref]$dockerNcpu) -and
-    $dockerNcpu -gt 0 -and
-    [double]::TryParse($desiredCpusRaw.Trim(), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$desiredCpus) -and
-    $desiredCpus -gt $dockerNcpu
-) {
-    [Environment]::SetEnvironmentVariable("CPUS", "$dockerNcpu", "Process")
-    Write-Host ("[run-env] Notice: Configured CPUS={0} exceeds Docker daemon limit ({1} CPUs available) -> auto-clamped CPUS={1} for this run." -f $desiredCpusRaw.Trim(), $dockerNcpu) -ForegroundColor Yellow
-}
-
-if ($LocalBuild) {
-    Write-Host "[run-env] Starting developer-infra (mode=$Mode, profile=$buildProfile, source=local-build, env=$EnvFile)..." -ForegroundColor Cyan
-    & docker @composeArgs up -d --build
-} elseif ($NoBuild) {
-    Write-Host "[run-env] Starting developer-infra (mode=$Mode, profile=$buildProfile, source=cached, env=$EnvFile)..." -ForegroundColor Cyan
-    & docker @composeArgs up -d --no-build
-} else {
-    $imageRef = "${imageRepo}:${buildProfile}"
-    Write-Host "[run-env] Pulling pre-built image ($imageRef)..." -ForegroundColor Cyan
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    & docker @composeArgs pull ubuntu-dev
-    $pullRc = $LASTEXITCODE
-    $ErrorActionPreference = $prevEap
-
-    if ($pullRc -eq 0) {
-        Write-Host "[run-env] Starting developer-infra (mode=$Mode, profile=$buildProfile, source=registry, env=$EnvFile)..." -ForegroundColor Cyan
-        & docker @composeArgs up -d --no-build
-    } else {
-        Write-Host "[run-env] Pre-built image unavailable ($imageRef); falling back to local BuildKit build..." -ForegroundColor Yellow
-        Write-Host "[run-env] Starting developer-infra (mode=$Mode, profile=$buildProfile, source=local-build, env=$EnvFile)..." -ForegroundColor Cyan
-        & docker @composeArgs up -d --build
-    }
-}
-if ($LASTEXITCODE -ne 0) {
-    exit $LASTEXITCODE
-}
-
-Write-Host ""
-if ($buildProfile -eq "lite") {
-    Write-Host "Ready (profile=lite: VPN + Chromium verification build):" -ForegroundColor Green
-    Write-Host "  noVNC       : http://${bindHost}:${novncPort}/vnc.html"
-    Write-Host "  VPN status  : .\vpn-ctl.ps1 status  (in Chromium: http://127.0.0.1:9099)"
-    Write-Host "  Diagnostics : .\diag-env.ps1"
-    Write-Host "  Upgrade full: .\run-env.ps1 -Profile full -AutoPort"
-} else {
-    Write-Host "Ready (profile=full):" -ForegroundColor Green
-    Write-Host "  code-server : http://${bindHost}:${codePort}"
-    Write-Host "  noVNC       : http://${bindHost}:${novncPort}/vnc.html"
-    Write-Host "  OmniRoute   : http://${bindHost}:${omniPort}"
-    Write-Host "  VPN status  : .\vpn-ctl.ps1 status  (in Chromium: http://127.0.0.1:9099)"
-    Write-Host "  Claude Code : .\start-claude.ps1"
-}
-Write-Host ""
-
-if (-not $Detach) {
-    & docker @composeArgs exec -it -u coder -w /home/coder/workspace ubuntu-dev bash
-    exit $LASTEXITCODE
 }

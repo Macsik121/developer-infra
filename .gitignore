@@ -1,37 +1,45 @@
-# Secrets & local environment
+# Local VM configuration & secrets (NEVER commit)
+devvm.env
 .env
 .env.*
+!devvm.env.example
 !.env.example
 
-# Local sing-box secrets & runtime state (NEVER commit)
-sing-box/config.json
-sing-box/config.*.json
-!sing-box/config.json.example
-sing-box/cache.db
-sing-box/*.db
-sing-box/*.db-journal
-sing-box/*.db-wal
-sing-box/what-is-my-ip*
-sing-box/sing-box-*/
+# SSH private/public keys & host-generated configs
+*.key
+*.pem
+*_ed25519
+*_ed25519.pub
+known_hosts
+ssh_dev_config
 
-# User workspace & local data
-workspace/
-diagnostics/
+# VM disk images, checkpoints, seed media & downloads
+*.vhdx
+*.avhdx
+*.vhd
+*.qcow2
+*.img
+*.iso
+SHA256SUMS
+
+# Runtime diagnostics, logs, PIDs & release archives
+diag/
+diag-*.txt
+xpra-*.log
+xpra-*.pid
 *.log
 *.pid
+*.zip
 
-# AI Studio web console build / runtime artifacts
-node_modules/
-dist/
-.playwright-cli/
-
-# OS & editor artifacts
+# Python, OS & IDE artifacts
+__pycache__/
+*.pyc
+.pytest_cache/
 .DS_Store
 Thumbs.db
 *.swp
 *.swo
 .vscode/
 .idea/
-__pycache__/
-*.pyc
-.pytest_cache/
+node_modules/
+dist/

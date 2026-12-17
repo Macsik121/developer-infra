@@ -1,14 +1,17 @@
-# Enforce consistent line endings across Windows (WSL2/PowerShell) and Linux
+# Enforce consistent line endings across Windows (PowerShell) and Linux guest VM
 * text=auto
 
-# Container & Linux shell/Python scripts MUST stay LF
+# All Linux guest files (including extensionless app-ctl & networkd hooks) MUST stay LF
+vm/guest/** text eol=lf
+devvm.env.example text eol=lf
+
+# Scripts, configs, CI, tests and docs stay LF
 *.sh text eol=lf
 *.py text eol=lf
-Dockerfile text eol=lf
-supervisord.conf text eol=lf
-*.yaml text eol=lf
 *.yml text eol=lf
+*.yaml text eol=lf
 *.json text eol=lf
+*.md text eol=lf
 
-# Windows PowerShell scripts
+# Windows PowerShell scripts (pure 7-bit ASCII)
 *.ps1 text eol=crlf

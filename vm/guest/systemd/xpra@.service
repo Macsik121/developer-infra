@@ -1,0 +1,36 @@
+[Unit]
+Description=developer-infra Hardened Xpra 6.x Seamless Display Server (:%i)
+After=default.target
+
+[Service]
+Type=simple
+# Hardened default: clipboard & speaker disabled at server level (defense-in-depth with client).
+# P0-2: Config is root-owned (/etc/devinfra/xpra.env, 0644 root:root) so unprivileged
+# user `dev` cannot weaken Xpra server flags. To opt in persistently via vmadmin:
+#   XPRA_CLIPBOARD_FLAG=--clipboard=yes
+#   XPRA_SPEAKER_FLAG=--speaker=on
+Environment=XPRA_CLIPBOARD_FLAG=--clipboard=no
+Environment=XPRA_SPEAKER_FLAG=--speaker=off
+EnvironmentFile=-/etc/devinfra/xpra.env
+ExecStart=/usr/bin/xpra start :%i \
+  --daemon=no \
+  --systemd-run=no \
+  --bind=auto \
+  --mdns=no \
+  --html=off \
+  ${XPRA_CLIPBOARD_FLAG} \
+  --file-transfer=no \
+  --open-files=no \
+  --open-url=no \
+  --printing=no \
+  --webcam=no \
+  --microphone=off \
+  ${XPRA_SPEAKER_FLAG} \
+  --notifications=no \
+  --exit-with-children=no
+ExecStop=/usr/bin/xpra stop :%i
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
