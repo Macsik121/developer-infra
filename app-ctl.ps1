@@ -77,9 +77,10 @@ if ($Profile -notmatch '^[A-Za-z0-9._-]{1,48}$') {
     throw "Invalid profile name '$Profile'. Allowed: [A-Za-z0-9._-] (1..48 chars)."
 }
 
-$XpraPidFile = Join-Path $Paths.DataDir ("xpra-{0}.pid" -f $VmName)
-$XpraOutLog  = Join-Path $Paths.DataDir ("xpra-{0}.out.log" -f $VmName)
-$XpraErrLog  = Join-Path $Paths.DataDir ("xpra-{0}.err.log" -f $VmName)
+$XpraPidFile   = Join-Path $Paths.DataDir ("xpra-{0}.pid" -f $VmName)
+$XpraFlagsFile = Join-Path $Paths.DataDir ("xpra-{0}.flags" -f $VmName)
+$XpraOutLog    = Join-Path $Paths.DataDir ("xpra-{0}.out.log" -f $VmName)
+$XpraErrLog    = Join-Path $Paths.DataDir ("xpra-{0}.err.log" -f $VmName)
 
 function Get-RunningXpraClientPid {
     param(
@@ -131,12 +132,29 @@ function Connect-XpraTransport {
         [switch]$ForceForeground
     )
 
-    $displayNum = ($Config["XPRA_DISPLAY"] -replace '^:', '')
+    $displayNum  = ($Config["XPRA_DISPLAY"] -replace '^:', '')
+    $titleSuffix = $Config["XPRA_WINDOW_TITLE_SUFFIX"]
+    $encoding    = if ([string]::IsNullOrWhiteSpace($Config["XPRA_ENCODING"])) { "auto" } else { $Config["XPRA_ENCODING"] }
+    $clipFlag    = if ($Clipboard -or $Config["XPRA_CLIPBOARD_DEFAULT"] -eq "1") { "--clipboard=yes" } else { "--clipboard=no" }
+    $speakerFlag = if ($Audio -or ($Config.ContainsKey("XPRA_SPEAKER_DEFAULT") -and $Config["XPRA_SPEAKER_DEFAULT"] -eq "1")) { "--speaker=on" } else { "--speaker=off" }
+    $desiredSig  = "${clipFlag}|${speakerFlag}"
+
     if (-not $ForceForeground) {
         $existingPid = Get-RunningXpraClientPid -Ip $Ip -DisplayNum $displayNum
         if ($existingPid -gt 0) {
-            Write-Ok "Xpra session is already active (PID $existingPid); window will appear on your desktop automatically."
-            return 0
+            $activeSig = ""
+            if (Test-Path -LiteralPath $XpraFlagsFile) {
+                $activeSig = [string](Get-Content -LiteralPath $XpraFlagsFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+            }
+            if ($activeSig -eq $desiredSig) {
+                Write-Ok "Xpra session is already active (PID $existingPid, $clipFlag, $speakerFlag); window will appear on your desktop automatically."
+                return 0
+            }
+            Write-Info "Requested Xpra flags ($clipFlag, $speakerFlag) differ from active viewer (PID $existingPid); re-attaching viewer..."
+            Stop-Process -Id $existingPid -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $XpraPidFile -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $XpraFlagsFile -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 400
         }
     }
 
@@ -144,11 +162,6 @@ function Connect-XpraTransport {
     if ([string]::IsNullOrWhiteSpace($xpraExe)) {
         throw "Windows Xpra 6.x client not found. Install Xpra 6.x (https://xpra.org/trac/wiki/Download) or set XPRA_CLIENT_PATH in devvm.env."
     }
-
-    $titleSuffix = $Config["XPRA_WINDOW_TITLE_SUFFIX"]
-    $encoding    = if ([string]::IsNullOrWhiteSpace($Config["XPRA_ENCODING"])) { "auto" } else { $Config["XPRA_ENCODING"] }
-    $clipFlag    = if ($Clipboard -or $Config["XPRA_CLIPBOARD_DEFAULT"] -eq "1") { "--clipboard=yes" } else { "--clipboard=no" }
-    $speakerFlag = if ($Audio -or ($Config.ContainsKey("XPRA_SPEAKER_DEFAULT") -and $Config["XPRA_SPEAKER_DEFAULT"] -eq "1")) { "--speaker=on" } else { "--speaker=off" }
 
     # P1-2 / ST-4: Force native Windows OpenSSH using generated SSH config (zero nested quotes)
     $sshCfgSafe = Ensure-DevSshConfig -Paths $Paths
@@ -169,6 +182,7 @@ function Connect-XpraTransport {
         "--webcam=no",
         "--microphone=off",
         $speakerFlag,
+        "--av-sync=no",
         "--notifications=no",
         "--tray=yes"
     )
@@ -192,9 +206,11 @@ function Connect-XpraTransport {
             -RedirectStandardError $XpraErrLog `
             -PassThru
         Set-Content -LiteralPath $XpraPidFile -Value ([string]$proc.Id) -Encoding ASCII
+        Set-Content -LiteralPath $XpraFlagsFile -Value $desiredSig -Encoding ASCII
         Start-Sleep -Milliseconds 1200
         if ($proc.HasExited) {
             Remove-Item -LiteralPath $XpraPidFile -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $XpraFlagsFile -Force -ErrorAction SilentlyContinue
             Write-WarnMsg "Background Xpra client exited immediately (exit=$($proc.ExitCode)). Check $XpraErrLog or retry with -Foreground."
             return [int]$proc.ExitCode
         }
@@ -219,6 +235,7 @@ if ($Action -eq "detach") {
         }
         Remove-Item -LiteralPath $XpraPidFile -Force -ErrorAction SilentlyContinue
     }
+    Remove-Item -LiteralPath $XpraFlagsFile -Force -ErrorAction SilentlyContinue
     if (-not $stoppedAny) {
         try {
             $procs = Get-CimInstance Win32_Process -Filter "Name LIKE 'Xpra%.exe'" -ErrorAction SilentlyContinue

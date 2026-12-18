@@ -211,6 +211,9 @@ class TestVmInfraV2(unittest.TestCase):
             self.assertFalse(prefs["geo.enabled"]["Value"])
 
         self.assertFalse(balanced["Preferences"]["privacy.resistFingerprinting"]["Value"])
+        self.assertFalse(balanced["SanitizeOnShutdown"])
+        self.assertEqual(balanced["Preferences"]["browser.startup.page"]["Value"], 3)
+        self.assertEqual(balanced["Preferences"]["browser.sessionstore.privacy_level"]["Value"], 0)
         self.assertTrue(strict["Preferences"]["privacy.resistFingerprinting"]["Value"])
         self.assertTrue(strict["Preferences"]["webgl.disabled"]["Value"])
         self.assertFalse(strict["Preferences"]["media.peerconnection.enabled"]["Value"])
@@ -251,9 +254,12 @@ class TestVmInfraV2(unittest.TestCase):
             "--webcam=no",
             "--microphone=off",
             "--speaker=off",
+            "--av-sync=no",
             "--mdns=no",
             "--bind=auto",
             "EnvironmentFile=-/etc/devinfra/xpra.env",
+            "ExecStop=-/usr/local/bin/app-ctl stop-all",
+            "TimeoutStopSec=25",
         ):
             self.assertIn(flag, unit, f"Missing hardened flag {flag} in xpra@.service")
         self.assertNotIn("--dbus-proxy", unit)
@@ -269,6 +275,7 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("--clipboard=no", app_ps1)
         self.assertIn("--speaker=off", app_ps1)
         self.assertIn("--speaker=on", app_ps1)
+        self.assertIn("--av-sync=no", app_ps1)
         self.assertIn("$Audio", app_ps1)
         self.assertIn("--file-transfer=no", app_ps1)
         self.assertIn("--webcam=no", app_ps1)
@@ -296,6 +303,8 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("resolve_waterfox_bin", guest_appctl)
         self.assertIn("resolve_custom_app", guest_appctl)
         self.assertIn("cmd_apps()", guest_appctl)
+        self.assertIn("PULSE_SERVER=unix:${xpra_pulse_sock}", guest_appctl)
+        self.assertIn("PULSE_SINK=Xpra-Speaker", guest_appctl)
         self.assertIn("QT_QPA_PLATFORM=xcb", guest_appctl)
         self.assertIn("ELECTRON_OZONE_PLATFORM_HINT=x11", guest_appctl)
         for sub in ("launch", "apps", "list", "stop", "stop-all"):
@@ -313,6 +322,7 @@ class TestVmInfraV2(unittest.TestCase):
         run_ps1 = (REPO_ROOT / "run-env.ps1").read_text(encoding="utf-8")
         self.assertIn('"sync-guest"', run_ps1)
         self.assertIn("SYNC_GUEST_OK", run_ps1)
+        self.assertIn("Run '.\\run-env.ps1 destroy' first to recreate from scratch", run_ps1)
 
     def test_hyperv_and_image_p0_2_st4_st6_contracts(self):
         hv = (REPO_ROOT / "vm/host/lib-hyperv.ps1").read_text(encoding="utf-8")

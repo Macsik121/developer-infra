@@ -26,9 +26,12 @@ ExecStart=/usr/bin/xpra start :%i \
   --webcam=no \
   --microphone=off \
   ${XPRA_SPEAKER_FLAG} \
+  --av-sync=no \
   --notifications=no \
   --exit-with-children=no
+ExecStop=-/usr/local/bin/app-ctl stop-all
 ExecStop=/usr/bin/xpra stop :%i
+TimeoutStopSec=25
 Restart=on-failure
 RestartSec=3
 

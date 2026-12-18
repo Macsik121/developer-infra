@@ -251,12 +251,30 @@ cmd_launch() {
       ;;
   esac
 
-  DISPLAY="$DISPLAY_TARGET" \
-  MOZ_ENABLE_WAYLAND=0 \
-  GDK_BACKEND=x11 \
-  QT_QPA_PLATFORM=xcb \
-  ELECTRON_OZONE_PLATFORM_HINT=x11 \
-  nohup "${cmd[@]}" >"$log_file" 2>&1 </dev/null &
+  local -a launch_env=(
+    "DISPLAY=${DISPLAY_TARGET}"
+    "MOZ_ENABLE_WAYLAND=0"
+    "GDK_BACKEND=x11"
+    "QT_QPA_PLATFORM=xcb"
+    "ELECTRON_OZONE_PLATFORM_HINT=x11"
+  )
+  local xpra_pulse_sock="${XDG_RUNTIME_DIR}/xpra/${XPRA_DISPLAY_NUM}/pulse/native"
+  if [[ ! -S "$xpra_pulse_sock" ]] && [[ -r /etc/devinfra/xpra.env ]] && grep -qx 'XPRA_SPEAKER_FLAG=--speaker=on' /etc/devinfra/xpra.env 2>/dev/null; then
+    local _pwait
+    for _pwait in $(seq 1 16); do
+      [[ -S "$xpra_pulse_sock" ]] && break
+      sleep 0.25
+    done
+  fi
+  if [[ -S "$xpra_pulse_sock" ]]; then
+    launch_env+=("PULSE_SERVER=unix:${xpra_pulse_sock}")
+    launch_env+=("PULSE_SINK=Xpra-Speaker")
+    if [[ -f "${XDG_RUNTIME_DIR}/xpra/${XPRA_DISPLAY_NUM}/pulse/cookie" ]]; then
+      launch_env+=("PULSE_COOKIE=${XDG_RUNTIME_DIR}/xpra/${XPRA_DISPLAY_NUM}/pulse/cookie")
+    fi
+  fi
+
+  nohup env "${launch_env[@]}" "${cmd[@]}" >"$log_file" 2>&1 </dev/null &
   local pid=$!
 
   cat >"$meta_file" <<EOF
@@ -350,9 +368,9 @@ stop_meta_file() {
   if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
     kill -TERM "$pid" 2>/dev/null || true
     local i
-    for i in $(seq 1 20); do
+    for i in $(seq 1 40); do
       kill -0 "$pid" 2>/dev/null || break
-      sleep 0.2
+      sleep 0.25
     done
     if kill -0 "$pid" 2>/dev/null; then
       kill -KILL "$pid" 2>/dev/null || true
@@ -406,6 +424,8 @@ cmd_stop_all() {
   shopt -u nullglob
   if [[ "$stopped" -eq 0 ]]; then
     echo "No managed GUI applications were running."
+  else
+    sync || true
   fi
 }
 

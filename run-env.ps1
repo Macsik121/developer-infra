@@ -67,6 +67,10 @@ if ([string]::IsNullOrWhiteSpace($Command) -or $Command -eq "help") {
 switch ($Command) {
     "init" {
         Assert-HyperVAccess
+        $existingVm = Get-VM -Name $VmName -ErrorAction SilentlyContinue
+        if ($existingVm) {
+            throw "Hyper-V VM '$VmName' already exists (State=$($existingVm.State)). Run '.\run-env.ps1 destroy' first to recreate from scratch, or '.\run-env.ps1 up' to resume it."
+        }
         Ensure-DevVmKeys -Paths $Paths
 
         $qcow2 = Get-UbuntuCloudImage -Config $Config -Paths $Paths
@@ -239,6 +243,17 @@ if not sys_xpra_env.exists():
 
 subprocess.run(["systemctl", "daemon-reload"], check=False)
 subprocess.run(["/usr/local/sbin/devinfra-lan-guard.sh", "apply"], check=True)
+wf_preset = "balanced"
+vm_conf = pathlib.Path("/etc/devinfra/vm.conf")
+if vm_conf.is_file():
+    for raw in vm_conf.read_text(errors="ignore").splitlines():
+        if raw.strip().startswith("WATERFOX_PRIVACY_PRESET="):
+            cand = raw.split("=", 1)[1].strip().strip('"').strip("'")
+            if cand in ("balanced", "strict-rfp"):
+                wf_preset = cand
+            break
+if pathlib.Path("/usr/local/sbin/install-waterfox.sh").is_file():
+    subprocess.run(["/usr/local/sbin/install-waterfox.sh", "--apply-policy", wf_preset], check=False)
 try:
     dev_uid = pwd.getpwnam("dev").pw_uid
     rdir = f"/run/user/{dev_uid}"

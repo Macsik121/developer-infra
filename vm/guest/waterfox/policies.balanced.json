@@ -9,6 +9,7 @@
     "NoDefaultBookmarks": true,
     "OfferToSaveLogins": false,
     "PasswordManagerEnabled": false,
+    "SanitizeOnShutdown": false,
     "NetworkPrediction": false,
     "HTTPSOnlyMode": "force_enabled",
     "DNSOverHTTPS": {
@@ -62,6 +63,26 @@
       "browser.cache.disk.enable": {
         "Value": false,
         "Status": "locked"
+      },
+      "browser.startup.page": {
+        "Value": 3,
+        "Status": "default"
+      },
+      "browser.sessionstore.privacy_level": {
+        "Value": 0,
+        "Status": "default"
+      },
+      "privacy.clearOnShutdown.cookies": {
+        "Value": false,
+        "Status": "default"
+      },
+      "privacy.clearOnShutdown.offlineApps": {
+        "Value": false,
+        "Status": "default"
+      },
+      "privacy.clearOnShutdown.sessions": {
+        "Value": false,
+        "Status": "default"
       },
       "privacy.resistFingerprinting": {
         "Value": false,
