@@ -7,15 +7,15 @@
 #   - Disables clipboard, file-transfer, open-files, open-url, printing, webcam,
 #     microphone, speaker, and notifications by default.
 #   - Appends visual `[VM]` badge to every forwarded window title.
-#   - Runs strictly as unprivileged `dev` user (never `vmadmin`).
-#   - Multi-window UX: launches Xpra client in background by default and auto-reuses
-#     an already-running Xpra session so multiple VM apps stay open simultaneously
-#     without blocking PowerShell or needing `-NoAttach`.
+#   - Runs strictly as unprivileged `dev` user (except `policy` which uses `vmadmin`).
+#   - Multi-window UX: launches Xpra client in background by default, verifies live
+#     guest attachment + IP/flag parity, and cleanly terminates process trees on
+#     re-attach/detach so child ssh.exe never locks log files.
 # ==============================================================================
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("", "waterfox", "terminal", "run", "apps", "list", "attach", "detach", "stop", "stop-all", "status", "help")]
+    [ValidateSet("", "waterfox", "terminal", "run", "restart", "logs", "apps", "list", "attach", "detach", "policy", "stop", "stop-all", "status", "help")]
     [string]$Action = "",
 
     [Parameter(Position = 1)]
@@ -45,10 +45,14 @@ Usage:
   .\app-ctl.ps1 waterfox [-Profile <name>] [-Url <url>] [-Clipboard] [-Audio] [-Foreground]
   .\app-ctl.ps1 terminal [-Profile <name>] [-Clipboard] [-Audio] [-Foreground]
   .\app-ctl.ps1 run <app|/path/to/bin> [-Profile <name>] [-AppArgs @(...)] [-Clipboard] [-Audio] [-Foreground]
+  .\app-ctl.ps1 restart <app> [-Profile <name>] [-Clipboard] [-Audio] [-Foreground]
+  .\app-ctl.ps1 logs <app> [-Profile <name>]  Show recent stdout/stderr log for an app
   .\app-ctl.ps1 apps                Show all built-in and installed GUI apps in VM
   .\app-ctl.ps1 list                Show currently running GUI apps in VM
   .\app-ctl.ps1 attach [-Clipboard] [-Audio] [-Foreground]  Re-attach Xpra to running VM windows
   .\app-ctl.ps1 detach              Close local Windows Xpra viewer (keeps apps running in VM)
+  .\app-ctl.ps1 policy <show|clipboard-on|clipboard-off|audio-on|audio-off>
+                                    Safely manage root-owned /etc/devinfra/xpra.env (via vmadmin)
   .\app-ctl.ps1 stop <app> [-Profile <name>]
   .\app-ctl.ps1 stop-all
   .\app-ctl.ps1 status
@@ -82,26 +86,54 @@ $XpraFlagsFile = Join-Path $Paths.DataDir ("xpra-{0}.flags" -f $VmName)
 $XpraOutLog    = Join-Path $Paths.DataDir ("xpra-{0}.out.log" -f $VmName)
 $XpraErrLog    = Join-Path $Paths.DataDir ("xpra-{0}.err.log" -f $VmName)
 
+function Stop-XpraProcessTree {
+    param([Parameter(Mandatory)][int]$ProcessId)
+    if ($ProcessId -le 0) { return }
+    # Terminate Xpra and its child ssh.exe together so redirected log files are released immediately.
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $tk = Get-Command taskkill.exe -ErrorAction SilentlyContinue
+        if ($tk) {
+            & $tk.Source /PID $ProcessId /T /F 2>$null | Out-Null
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue
+}
+
 function Get-RunningXpraClientPid {
     param(
         [string]$Ip,
         [string]$DisplayNum
     )
-    # 1. Fast check via saved PID file
+    $needle = "ssh://dev@${Ip}/${DisplayNum}"
+    # 1. Fast check via saved PID file, verifying it still targets the current VM IP & display
     if (Test-Path -LiteralPath $XpraPidFile) {
         $rawPid = (Get-Content -LiteralPath $XpraPidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
         if ($rawPid -and ($rawPid.Trim() -match '^\d+$')) {
-            $proc = Get-Process -Id ([int]$rawPid.Trim()) -ErrorAction SilentlyContinue
+            $pidInt = [int]$rawPid.Trim()
+            $proc = Get-Process -Id $pidInt -ErrorAction SilentlyContinue
             if ($proc -and $proc.ProcessName -like 'Xpra*') {
-                return [int]$proc.Id
+                $cimProc = Get-CimInstance Win32_Process -Filter "ProcessId = $pidInt" -ErrorAction SilentlyContinue
+                if ($cimProc -and $cimProc.CommandLine) {
+                    if ($cimProc.CommandLine.Contains($needle)) {
+                        return $pidInt
+                    }
+                    # Stale Xpra client attached to an old VM IP (e.g. before reboot): clean it up
+                    Stop-XpraProcessTree -ProcessId $pidInt
+                } else {
+                    return $pidInt
+                }
             }
         }
         Remove-Item -LiteralPath $XpraPidFile -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $XpraFlagsFile -Force -ErrorAction SilentlyContinue
     }
 
     # 2. Fallback: scan running Xpra client processes matching this VM session
     try {
-        $needle = "ssh://dev@${Ip}/${DisplayNum}"
         $procs = Get-CimInstance Win32_Process -Filter "Name LIKE 'Xpra%.exe'" -ErrorAction SilentlyContinue
         foreach ($p in @($procs)) {
             if ($p.CommandLine -and $p.CommandLine.Contains($needle)) {
@@ -112,6 +144,29 @@ function Get-RunningXpraClientPid {
         # Best effort only
     }
     return 0
+}
+
+function Get-GuestXpraClientCount {
+    param([Parameter(Mandatory)][string]$Ip)
+    $ssh = Get-Command ssh.exe -ErrorAction SilentlyContinue
+    if (-not $ssh) { return -1 }
+    $args = @(Get-SshBaseArgs -KeyPath $Paths.DevKeyPath -KnownHostsPath $Paths.KnownHostsPath)
+    $args += "dev@${Ip}"
+    $args += "/usr/local/bin/app-ctl clients"
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = (& $ssh.Source @args 2>$null)
+        $rc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($rc -ne 0 -or -not $out) { return -1 }
+    $first = ([string]($out | Select-Object -First 1)).Trim()
+    if ($first -match '^\d+$') {
+        return [int]$first
+    }
+    return -1
 }
 
 function Format-WinArgString {
@@ -137,7 +192,7 @@ function Connect-XpraTransport {
     $encoding    = if ([string]::IsNullOrWhiteSpace($Config["XPRA_ENCODING"])) { "auto" } else { $Config["XPRA_ENCODING"] }
     $clipFlag    = if ($Clipboard -or $Config["XPRA_CLIPBOARD_DEFAULT"] -eq "1") { "--clipboard=yes" } else { "--clipboard=no" }
     $speakerFlag = if ($Audio -or ($Config.ContainsKey("XPRA_SPEAKER_DEFAULT") -and $Config["XPRA_SPEAKER_DEFAULT"] -eq "1")) { "--speaker=on" } else { "--speaker=off" }
-    $desiredSig  = "${clipFlag}|${speakerFlag}"
+    $desiredSig  = "${Ip}|${displayNum}|${clipFlag}|${speakerFlag}"
 
     if (-not $ForceForeground) {
         $existingPid = Get-RunningXpraClientPid -Ip $Ip -DisplayNum $displayNum
@@ -147,14 +202,19 @@ function Connect-XpraTransport {
                 $activeSig = [string](Get-Content -LiteralPath $XpraFlagsFile -ErrorAction SilentlyContinue | Select-Object -First 1)
             }
             if ($activeSig -eq $desiredSig) {
-                Write-Ok "Xpra session is already active (PID $existingPid, $clipFlag, $speakerFlag); window will appear on your desktop automatically."
-                return 0
+                $guestClients = Get-GuestXpraClientCount -Ip $Ip
+                if ($guestClients -ne 0) {
+                    Write-Ok "Xpra session is already active (PID $existingPid, $clipFlag, $speakerFlag); window will appear on your desktop automatically."
+                    return 0
+                }
+                Write-WarnMsg "Local Xpra client (PID $existingPid) is detached on guest :$displayNum (clients=0); re-attaching viewer..."
+            } else {
+                Write-Info "Requested Xpra target/flags ($clipFlag, $speakerFlag) differ from active viewer (PID $existingPid); re-attaching viewer..."
             }
-            Write-Info "Requested Xpra flags ($clipFlag, $speakerFlag) differ from active viewer (PID $existingPid); re-attaching viewer..."
-            Stop-Process -Id $existingPid -Force -ErrorAction SilentlyContinue
+            Stop-XpraProcessTree -ProcessId $existingPid
             Remove-Item -LiteralPath $XpraPidFile -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $XpraFlagsFile -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Milliseconds 400
+            Start-Sleep -Milliseconds 500
         }
     }
 
@@ -199,19 +259,34 @@ function Connect-XpraTransport {
         Write-Info "Starting background hardened Xpra 6.x session ($clipFlag, $speakerFlag, title badge '$titleSuffix')..."
         Ensure-Directory $Paths.DataDir
         $argStr = Format-WinArgString -ArgList $xpraArgs
-        $proc = Start-Process -FilePath $xpraExe `
-            -ArgumentList $argStr `
-            -WindowStyle Hidden `
-            -RedirectStandardOutput $XpraOutLog `
-            -RedirectStandardError $XpraErrLog `
-            -PassThru
+        $outLog = $XpraOutLog
+        $errLog = $XpraErrLog
+        try {
+            $proc = Start-Process -FilePath $xpraExe `
+                -ArgumentList $argStr `
+                -WindowStyle Hidden `
+                -RedirectStandardOutput $outLog `
+                -RedirectStandardError $errLog `
+                -PassThru
+        } catch {
+            # Fallback to timestamped log files if a lingering handle still locks the default log
+            $stamp  = [DateTime]::UtcNow.ToString("HHmmss")
+            $outLog = Join-Path $Paths.DataDir ("xpra-{0}-{1}.out.log" -f $VmName, $stamp)
+            $errLog = Join-Path $Paths.DataDir ("xpra-{0}-{1}.err.log" -f $VmName, $stamp)
+            $proc = Start-Process -FilePath $xpraExe `
+                -ArgumentList $argStr `
+                -WindowStyle Hidden `
+                -RedirectStandardOutput $outLog `
+                -RedirectStandardError $errLog `
+                -PassThru
+        }
         Set-Content -LiteralPath $XpraPidFile -Value ([string]$proc.Id) -Encoding ASCII
         Set-Content -LiteralPath $XpraFlagsFile -Value $desiredSig -Encoding ASCII
         Start-Sleep -Milliseconds 1200
         if ($proc.HasExited) {
             Remove-Item -LiteralPath $XpraPidFile -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $XpraFlagsFile -Force -ErrorAction SilentlyContinue
-            Write-WarnMsg "Background Xpra client exited immediately (exit=$($proc.ExitCode)). Check $XpraErrLog or retry with -Foreground."
+            Write-WarnMsg "Background Xpra client exited immediately (exit=$($proc.ExitCode)). Check $errLog or retry with -Foreground."
             return [int]$proc.ExitCode
         }
         Write-Ok "Background Xpra client running (PID $($proc.Id), tray icon active). You can launch more apps from this terminal."
@@ -229,7 +304,7 @@ if ($Action -eq "detach") {
         if ($rawPid -and ($rawPid.Trim() -match '^\d+$')) {
             $proc = Get-Process -Id ([int]$rawPid.Trim()) -ErrorAction SilentlyContinue
             if ($proc -and $proc.ProcessName -like 'Xpra*') {
-                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+                Stop-XpraProcessTree -ProcessId $proc.Id
                 $stoppedAny = $true
             }
         }
@@ -241,7 +316,7 @@ if ($Action -eq "detach") {
             $procs = Get-CimInstance Win32_Process -Filter "Name LIKE 'Xpra%.exe'" -ErrorAction SilentlyContinue
             foreach ($p in @($procs)) {
                 if ($p.CommandLine -and $p.CommandLine.Contains("ssh://dev@") -and $p.CommandLine.Contains("/${displayNum}")) {
-                    Stop-Process -Id ([int]$p.ProcessId) -Force -ErrorAction SilentlyContinue
+                    Stop-XpraProcessTree -ProcessId ([int]$p.ProcessId)
                     $stoppedAny = $true
                 }
             }
@@ -278,6 +353,83 @@ switch ($Action) {
         $rc = Connect-XpraTransport -Ip $ip -ForceForeground:$Foreground
         exit $rc
     }
+    "policy" {
+        $mode = if ([string]::IsNullOrWhiteSpace($TargetApp)) { "show" } else { $TargetApp.ToLowerInvariant() }
+        if ($mode -notin @("show", "clipboard-on", "clipboard-off", "audio-on", "audio-off")) {
+            throw "Invalid policy action '$TargetApp'. Allowed: show, clipboard-on, clipboard-off, audio-on, audio-off."
+        }
+        if ($mode -eq "show") {
+            $rc = Invoke-VmSsh -Ip $ip -User "vmadmin" -KeyPath $Paths.AdminKeyPath -KnownHostsPath $Paths.KnownHostsPath -RemoteCommand "sudo cat /etc/devinfra/xpra.env 2>/dev/null || echo '(not created yet - run sync-guest)'"
+            exit $rc
+        }
+        $pyPolicy = @'
+import os, pathlib, subprocess, sys
+
+mode = sys.argv[2]
+env_path = pathlib.Path("/etc/devinfra/xpra.env")
+clip = "--clipboard=no"
+spk  = "--speaker=off"
+if env_path.is_file():
+    for raw in env_path.read_text(errors="ignore").splitlines():
+        s = raw.strip()
+        if s in ("XPRA_CLIPBOARD_FLAG=--clipboard=yes", "XPRA_CLIPBOARD_FLAG=--clipboard=no"):
+            clip = s.split("=", 1)[1]
+        elif s in ("XPRA_SPEAKER_FLAG=--speaker=on", "XPRA_SPEAKER_FLAG=--speaker=off"):
+            spk = s.split("=", 1)[1]
+
+if mode == "clipboard-on":
+    clip = "--clipboard=yes"
+elif mode == "clipboard-off":
+    clip = "--clipboard=no"
+elif mode == "audio-on":
+    spk = "--speaker=on"
+    need = any(subprocess.run(["which", b], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0
+               for b in ("pulseaudio", "pactl", "gst-inspect-1.0"))
+    if need:
+        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+        subprocess.run(["apt-get", "update", "-y"], env=env, check=False)
+        subprocess.run(
+            ["apt-get", "install", "-y", "--no-install-recommends",
+             "pulseaudio", "pulseaudio-utils", "gstreamer1.0-pulseaudio",
+             "gstreamer1.0-plugins-base", "gstreamer1.0-plugins-good", "python3-gst-1.0"],
+            env=env, check=True,
+        )
+        subprocess.run(
+            ["apt-get", "install", "-y", "--no-install-recommends", "xpra-audio"],
+            env=env, check=False,
+        )
+elif mode == "audio-off":
+    spk = "--speaker=off"
+
+env_path.parent.mkdir(parents=True, exist_ok=True)
+content = (
+    "# Managed by vmadmin (root:root 0644) - unprivileged dev cannot modify server flags.\n"
+    f"XPRA_CLIPBOARD_FLAG={clip}\n"
+    f"XPRA_SPEAKER_FLAG={spk}\n"
+)
+env_path.write_text(content)
+os.chown(env_path, 0, 0)
+os.chmod(env_path, 0o644)
+print(content, end="")
+'@
+        $pyB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($pyPolicy.Replace("`r`n", "`n")))
+        Write-Info "Updating root-owned /etc/devinfra/xpra.env via vmadmin ($mode)..."
+        $rc = Invoke-VmSsh -Ip $ip -User "vmadmin" -KeyPath $Paths.AdminKeyPath -KnownHostsPath $Paths.KnownHostsPath `
+            -RemoteCommand "sudo python3 -c 'import base64,sys; exec(base64.b64decode(sys.argv[1]))' '$pyB64' '$mode'"
+        if ($rc -ne 0) {
+            throw "Failed to update /etc/devinfra/xpra.env (exit=$rc)."
+        }
+        Write-Ok "Policy updated ($mode). Restart VM ('.\run-env.ps1 down' then 'up') or restart xpra@100.service for server flags to take effect."
+        exit 0
+    }
+    "logs" {
+        if ([string]::IsNullOrWhiteSpace($TargetApp) -or $TargetApp -notmatch '^[A-Za-z0-9._/@+-]{1,128}$' -or $TargetApp.Contains("..")) {
+            throw "Specify valid app name: .\app-ctl.ps1 logs <app> [-Profile <name>]"
+        }
+        $cmd = "/usr/local/bin/app-ctl logs '$TargetApp' --profile '$Profile'"
+        $rc = Invoke-VmSsh -Ip $ip -User "dev" -KeyPath $Paths.DevKeyPath -KnownHostsPath $Paths.KnownHostsPath -RemoteCommand $cmd
+        exit $rc
+    }
     "stop-all" {
         $rc = Invoke-VmSsh -Ip $ip -User "dev" -KeyPath $Paths.DevKeyPath -KnownHostsPath $Paths.KnownHostsPath -RemoteCommand "/usr/local/bin/app-ctl stop-all"
         exit $rc
@@ -290,13 +442,15 @@ switch ($Action) {
         $rc = Invoke-VmSsh -Ip $ip -User "dev" -KeyPath $Paths.DevKeyPath -KnownHostsPath $Paths.KnownHostsPath -RemoteCommand $cmd
         exit $rc
     }
-    { $_ -in @("waterfox", "terminal", "run") } {
-        $launchApp = if ($Action -eq "run") { $TargetApp } else { $Action }
+    { $_ -in @("waterfox", "terminal", "run", "restart") } {
+        $isRestart = ($Action -eq "restart")
+        $launchApp = if ($Action -in @("run", "restart")) { $TargetApp } else { $Action }
         if ([string]::IsNullOrWhiteSpace($launchApp) -or $launchApp -notmatch '^[A-Za-z0-9._/@+-]{1,128}$' -or $launchApp.Contains("..")) {
-            throw "Specify a valid Linux app binary or preset name: .\app-ctl.ps1 run <app> (e.g. telegram-desktop, code, xterm)"
+            throw "Specify a valid Linux app binary or preset name: .\app-ctl.ps1 $Action <app> (e.g. telegram-desktop, code, xterm)"
         }
 
-        $launchCmd = "/usr/local/bin/app-ctl launch '$launchApp' --profile '$Profile'"
+        $guestSub = if ($isRestart) { "restart" } else { "launch" }
+        $launchCmd = "/usr/local/bin/app-ctl $guestSub '$launchApp' --profile '$Profile'"
         if ($launchApp -eq "waterfox" -and -not [string]::IsNullOrWhiteSpace($Url)) {
             $safeUrl = $Url.Replace("'", "'\''")
             $launchCmd += " --url '$safeUrl'"
@@ -306,10 +460,11 @@ switch ($Action) {
             $launchCmd += " -- $quotedExtra"
         }
 
-        Write-Info "Launching '$launchApp' (profile='$Profile') inside VM '$VmName' as unprivileged 'dev'..."
+        $verb = if ($isRestart) { "Restarting" } else { "Launching" }
+        Write-Info "$verb '$launchApp' (profile='$Profile') inside VM '$VmName' as unprivileged 'dev'..."
         $rc = Invoke-VmSsh -Ip $ip -User "dev" -KeyPath $Paths.DevKeyPath -KnownHostsPath $Paths.KnownHostsPath -RemoteCommand $launchCmd
         if ($rc -ne 0) {
-            throw "Guest app-ctl failed (exit=$rc)."
+            throw "Guest app-ctl failed (exit=$rc). Run '.\app-ctl.ps1 logs $launchApp' for full stderr output."
         }
 
         if ($NoAttach) {

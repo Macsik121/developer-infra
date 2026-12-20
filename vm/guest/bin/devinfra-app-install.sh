@@ -103,15 +103,17 @@ validate_single_line() {
 
 append_electron_flags() {
   local current="$1"
-  if [[ " ${current} " != *" --disable-gpu "* ]]; then
-    if [[ -n "$current" ]]; then
-      printf '%s --disable-gpu' "$current"
-    else
-      printf '%s' "--disable-gpu"
+  local flag
+  for flag in --disable-gpu --disable-dev-shm-usage; do
+    if [[ " ${current} " != *" ${flag} "* ]]; then
+      if [[ -n "$current" ]]; then
+        current="${current} ${flag}"
+      else
+        current="${flag}"
+      fi
     fi
-  else
-    printf '%s' "$current"
-  fi
+  done
+  printf '%s' "$current"
 }
 
 resolve_bin_path() {
@@ -145,15 +147,32 @@ extract_desktop_exec_bin() {
   local exec_line first_tok
   exec_line="$(awk -F= '$1=="Exec" {sub(/^[^=]*=/, ""); print; exit}' "$desktop_file" || true)"
   [[ -n "$exec_line" ]] || return 1
-  first_tok="$(awk '{
-    i = 1
-    if ($i == "env") i++
-    while (i <= NF && $i ~ /^[A-Za-z_][A-Za-z0-9_]*=/) i++
-    if (i <= NF) {
-      gsub(/^"|"$/, "", $i)
-      print $i
-    }
-  }' <<< "$exec_line")"
+  if command -v python3 >/dev/null 2>&1; then
+    first_tok="$(python3 -c '
+import shlex, sys
+try:
+    toks = shlex.split(sys.argv[1])
+except Exception:
+    toks = sys.argv[1].split()
+i = 0
+if i < len(toks) and toks[i] == "env":
+    i += 1
+while i < len(toks) and "=" in toks[i] and not toks[i].startswith("/"):
+    i += 1
+if i < len(toks):
+    print(toks[i])
+' "$exec_line" 2>/dev/null || true)"
+  else
+    first_tok="$(awk '{
+      i = 1
+      if ($i == "env") i++
+      while (i <= NF && $i ~ /^[A-Za-z_][A-Za-z0-9_]*=/) i++
+      if (i <= NF) {
+        gsub(/^"|"$/, "", $i)
+        print $i
+      }
+    }' <<< "$exec_line")"
+  fi
   [[ -n "$first_tok" ]] || return 1
   resolve_bin_path "$first_tok"
 }
@@ -196,22 +215,9 @@ detect_bin_from_package() {
   fi
 
   # 2. Parse Exec= from .desktop entries shipped by this package
-  local desktop_file exec_line first_tok
+  local desktop_file
   while IFS= read -r desktop_file; do
-    [[ -f "$desktop_file" ]] || continue
-    exec_line="$(awk -F= '$1=="Exec" {sub(/^[^=]*=/, ""); print; exit}' "$desktop_file" || true)"
-    [[ -n "$exec_line" ]] || continue
-    # Skip leading env KEY=VAL wrappers if present
-    first_tok="$(awk '{
-      i = 1
-      if ($i == "env") i++
-      while (i <= NF && $i ~ /^[A-Za-z_][A-Za-z0-9_]*=/) i++
-      if (i <= NF) {
-        gsub(/^"|"$/, "", $i)
-        print $i
-      }
-    }' <<< "$exec_line")"
-    if [[ -n "$first_tok" ]] && resolved="$(resolve_bin_path "$first_tok")"; then
+    if resolved="$(extract_desktop_exec_bin "$desktop_file")"; then
       printf '%s' "$resolved"
       return 0
     fi

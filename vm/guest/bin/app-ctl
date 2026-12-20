@@ -48,11 +48,14 @@ resolve_waterfox_bin() {
 usage() {
   cat <<'EOF'
 Usage:
-  app-ctl launch <waterfox|terminal|app-name|/path/to/bin> [--profile <name>] [--url <url>] [-- <args...>]
+  app-ctl launch|run <waterfox|terminal|app-name|/path/to/bin> [--profile <name>] [--url <url>] [-- <args...>]
+  app-ctl restart <app> [--profile <name>] [--url <url>] [-- <args...>]
+  app-ctl logs <app> [--profile <name>] [--lines <n>]
   app-ctl apps
   app-ctl list
   app-ctl stop <app> [--profile <name>]
   app-ctl stop-all
+  app-ctl clients
   app-ctl status
 EOF
 }
@@ -75,6 +78,64 @@ validate_app_name() {
 
 sanitize_state_token() {
   printf '%s' "$1" | tr '/:@+' '____'
+}
+
+unit_name_for_key() {
+  printf 'devinfra-app-%s.scope' "$1"
+}
+
+can_use_systemd_scope() {
+  command -v systemd-run >/dev/null 2>&1 \
+    && command -v systemctl >/dev/null 2>&1 \
+    && systemctl --user is-active --quiet default.target 2>/dev/null
+}
+
+scope_is_active() {
+  local unit="$1"
+  [[ -n "$unit" ]] || return 1
+  command -v systemctl >/dev/null 2>&1 || return 1
+  systemctl --user is-active --quiet "$unit" 2>/dev/null
+}
+
+list_active_app_scopes() {
+  local prefix="$1"
+  command -v systemctl >/dev/null 2>&1 || return 0
+  systemctl --user list-units --type=scope --state=active --no-legend --plain "${prefix}*.scope" 2>/dev/null \
+    | awk '{print $1}' || true
+}
+
+scope_proc_count() {
+  local unit="$1"
+  local cg
+  cg="$(systemctl --user show -p ControlGroup --value "$unit" 2>/dev/null || true)"
+  if [[ -n "$cg" && -r "/sys/fs/cgroup${cg}/cgroup.procs" ]]; then
+    wc -l < "/sys/fs/cgroup${cg}/cgroup.procs" 2>/dev/null | tr -d ' '
+    return 0
+  fi
+  printf '0'
+}
+
+meta_is_alive() {
+  local meta_file="$1"
+  local unit pid pgid key
+  unit="$(awk -F= '$1=="UNIT" {print $2; exit}' "$meta_file" || true)"
+  pid="$(awk -F= '$1=="PID" {print $2; exit}' "$meta_file" || true)"
+  pgid="$(awk -F= '$1=="PGID" {print $2; exit}' "$meta_file" || true)"
+  key="$(basename "$meta_file" .meta)"
+
+  if [[ -n "$unit" ]] && scope_is_active "$unit"; then
+    return 0
+  fi
+  if [[ -n "$(list_active_app_scopes "devinfra-app-${key}-w")" ]]; then
+    return 0
+  fi
+  if [[ -n "$pgid" && "$pgid" =~ ^[0-9]+$ ]] && kill -0 -- "-${pgid}" 2>/dev/null; then
+    return 0
+  fi
+  if [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+    return 0
+  fi
+  return 1
 }
 
 resolve_custom_app() {
@@ -128,13 +189,16 @@ ensure_transport_ready() {
       fi
       local sock="/tmp/.X11-unix/X${XPRA_DISPLAY_NUM}"
       local i
-      for i in $(seq 1 40); do
-        if [[ -S "$sock" ]]; then
+      for i in $(seq 1 60); do
+        if [[ -S "$sock" ]] && xpra list 2>/dev/null | grep -Eq "LIVE session at :${XPRA_DISPLAY_NUM}([^0-9]|$)"; then
           return 0
         fi
         sleep 0.25
       done
-      echo "ERROR: Xpra display socket ${sock} did not become ready within 10s." >&2
+      if [[ -S "$sock" ]]; then
+        return 0
+      fi
+      echo "ERROR: Xpra display :${XPRA_DISPLAY_NUM} did not become LIVE within 15s." >&2
       return 1
       ;;
     *)
@@ -145,15 +209,102 @@ ensure_transport_ready() {
 }
 
 prune_stale_state() {
-  local f pid
+  local f
   shopt -s nullglob
   for f in "${STATE_DIR}"/*.meta; do
-    pid="$(awk -F= '$1=="PID" {print $2; exit}' "$f" || true)"
-    if [[ -z "$pid" ]] || ! kill -0 "$pid" 2>/dev/null; then
+    if ! meta_is_alive "$f"; then
       rm -f "$f"
     fi
   done
   shopt -u nullglob
+}
+
+print_crash_diagnostics() {
+  local app="$1"
+  local rc="$2"
+  local log_file="$3"
+
+  echo "ERROR: Application '${app}' exited immediately (exit=${rc})." >&2
+  if [[ -f "$log_file" && -s "$log_file" ]]; then
+    echo "--- Last 25 lines of ${log_file} ---" >&2
+    tail -n 25 "$log_file" >&2 || true
+    echo "------------------------------------" >&2
+    if grep -Eqi "chrome-sandbox|setuid_sandbox_host|zygote_host_impl_linux|Operation not permitted.*namespace|Trace/breakpoint trap" "$log_file" 2>/dev/null; then
+      echo "HINT: Ubuntu 24.04 AppArmor restricted Chromium/Electron userns sandbox. Re-register with --no-sandbox:" >&2
+      echo "  (as vmadmin) sudo /usr/local/sbin/devinfra-app-install.sh register ${app} --bin <bin> --electron --args \"--no-sandbox\"" >&2
+    elif grep -Eqi "unknown option.*--disable-gpu|unrecognized.*--disable-gpu|invalid option.*disable-gpu" "$log_file" 2>/dev/null; then
+      echo "HINT: '${app}' is not an Electron/Chromium app and rejected --disable-gpu. Clear ARGS:" >&2
+      echo "  (as vmadmin) sudo sed -i 's/^ARGS=.*/ARGS=/' /etc/devinfra/apps.d/${app}.conf" >&2
+    fi
+  else
+    echo "Log file is empty: ${log_file}" >&2
+  fi
+}
+
+spawn_in_scope_or_setsid() {
+  local scope_unit="$1"
+  local rc_file="$2"
+  local log_file="$3"
+  local append_log="$4"
+  shift 4
+
+  # Arguments before '--CMD--' are env assignments, after '--CMD--' are command args.
+  local -a env_arr=()
+  local -a cmd_arr=()
+  local seen_sep=0
+  local arg
+  for arg in "$@"; do
+    if [[ "$seen_sep" -eq 0 && "$arg" == "--CMD--" ]]; then
+      seen_sep=1
+      continue
+    fi
+    if [[ "$seen_sep" -eq 0 ]]; then
+      env_arr+=("$arg")
+    else
+      cmd_arr+=("$arg")
+    fi
+  done
+
+  rm -f "$rc_file"
+  SPAWN_PID=""
+  SPAWN_PGID=""
+  SPAWN_UNIT=""
+
+  local runner='rc_file="$1"; shift; "$@"; rc=$?; printf "%s\n" "$rc" > "$rc_file"; exit "$rc"'
+
+  if can_use_systemd_scope; then
+    systemctl --user reset-failed "$scope_unit" 2>/dev/null || true
+    SPAWN_UNIT="$scope_unit"
+    if [[ "$append_log" -eq 1 ]]; then
+      nohup systemd-run --user --scope --quiet \
+        --unit="$scope_unit" \
+        --property=TimeoutStopSec=10s \
+        -- env "${env_arr[@]}" \
+        bash -c "$runner" _ "$rc_file" "${cmd_arr[@]}" \
+        >>"$log_file" 2>&1 </dev/null &
+    else
+      nohup systemd-run --user --scope --quiet \
+        --unit="$scope_unit" \
+        --property=TimeoutStopSec=10s \
+        -- env "${env_arr[@]}" \
+        bash -c "$runner" _ "$rc_file" "${cmd_arr[@]}" \
+        >"$log_file" 2>&1 </dev/null &
+    fi
+    SPAWN_PID=$!
+    SPAWN_PGID="$SPAWN_PID"
+  else
+    if [[ "$append_log" -eq 1 ]]; then
+      nohup setsid env "${env_arr[@]}" \
+        bash -c "$runner" _ "$rc_file" "${cmd_arr[@]}" \
+        >>"$log_file" 2>&1 </dev/null &
+    else
+      nohup setsid env "${env_arr[@]}" \
+        bash -c "$runner" _ "$rc_file" "${cmd_arr[@]}" \
+        >"$log_file" 2>&1 </dev/null &
+    fi
+    SPAWN_PID=$!
+    SPAWN_PGID="$SPAWN_PID"
+  fi
 }
 
 cmd_launch() {
@@ -197,17 +348,25 @@ cmd_launch() {
   local safe_app
   safe_app="$(sanitize_state_token "$app")"
   local key="${safe_app}__${profile}"
+  local primary_unit
+  primary_unit="$(unit_name_for_key "$key")"
   local meta_file="${STATE_DIR}/${key}.meta"
   local log_file="${STATE_DIR}/${key}.log"
+  local rc_file="${STATE_DIR}/${key}.rc"
 
-  if [[ -f "$meta_file" ]]; then
+  local already_running=0
+  if [[ -f "$meta_file" ]] && meta_is_alive "$meta_file"; then
+    already_running=1
+  elif scope_is_active "$primary_unit"; then
+    already_running=1
+  fi
+
+  # Waterfox locks its profile directory with --no-remote; never spawn a duplicate on the same profile.
+  if [[ "$app" == "waterfox" && "$already_running" -eq 1 ]]; then
     local existing_pid
-    existing_pid="$(awk -F= '$1=="PID" {print $2; exit}' "$meta_file" || true)"
-    if [[ -n "$existing_pid" ]] && kill -0 "$existing_pid" 2>/dev/null; then
-      echo "ALREADY_RUNNING app=${app} profile=${profile} pid=${existing_pid} display=${DISPLAY_TARGET}"
-      return 0
-    fi
-    rm -f "$meta_file"
+    existing_pid="$(awk -F= '$1=="PID" {print $2; exit}' "$meta_file" 2>/dev/null || true)"
+    echo "ALREADY_RUNNING app=${app} profile=${profile} pid=${existing_pid:-scope} display=${DISPLAY_TARGET}"
+    return 0
   fi
 
   local -a cmd=()
@@ -253,10 +412,14 @@ cmd_launch() {
 
   local -a launch_env=(
     "DISPLAY=${DISPLAY_TARGET}"
+    "XDG_SESSION_TYPE=x11"
+    "XDG_CURRENT_DESKTOP=GNOME"
     "MOZ_ENABLE_WAYLAND=0"
     "GDK_BACKEND=x11"
     "QT_QPA_PLATFORM=xcb"
     "ELECTRON_OZONE_PLATFORM_HINT=x11"
+    "GTK_USE_PORTAL=0"
+    "NO_AT_BRIDGE=1"
   )
   local xpra_pulse_sock="${XDG_RUNTIME_DIR}/xpra/${XPRA_DISPLAY_NUM}/pulse/native"
   if [[ ! -S "$xpra_pulse_sock" ]] && [[ -r /etc/devinfra/xpra.env ]] && grep -qx 'XPRA_SPEAKER_FLAG=--speaker=on' /etc/devinfra/xpra.env 2>/dev/null; then
@@ -274,18 +437,87 @@ cmd_launch() {
     fi
   fi
 
-  nohup env "${launch_env[@]}" "${cmd[@]}" >"$log_file" 2>&1 </dev/null &
-  local pid=$!
+  # Re-invoking an already-running non-Waterfox app raises/opens a new window
+  # (fixes single-instance Electron/Telegram/VS Code apps hidden in background/tray).
+  if [[ "$already_running" -eq 1 ]]; then
+    local sub_unit="devinfra-app-${key}-w$$.scope"
+    local sub_rc="${STATE_DIR}/${key}-w$$.rc"
+    spawn_in_scope_or_setsid "$sub_unit" "$sub_rc" "$log_file" 1 "${launch_env[@]}" --CMD-- "${cmd[@]}"
+
+    local _i
+    for _i in 1 2 3 4 5; do
+      sleep 0.25
+      if [[ -f "$sub_rc" ]]; then
+        break
+      fi
+    done
+
+    local exit_code=""
+    if [[ -f "$sub_rc" ]]; then
+      exit_code="$(tr -d ' \r\n' < "$sub_rc" || true)"
+      rm -f "$sub_rc"
+    fi
+
+    if [[ -n "$exit_code" && "$exit_code" != "0" ]] && ! scope_is_active "$sub_unit"; then
+      print_crash_diagnostics "$app" "$exit_code" "$log_file"
+      return 1
+    fi
+
+    if scope_is_active "$sub_unit" || kill -0 "$SPAWN_PID" 2>/dev/null; then
+      echo "LAUNCHED_WINDOW app=${app} profile=${profile} unit=${SPAWN_UNIT:-none} pid=${SPAWN_PID} display=${DISPLAY_TARGET}"
+    else
+      echo "SIGNALED_EXISTING app=${app} profile=${profile} display=${DISPLAY_TARGET} (signaled running instance to raise/open window; use 'restart' if stuck)"
+    fi
+    return 0
+  fi
+
+  spawn_in_scope_or_setsid "$primary_unit" "$rc_file" "$log_file" 0 "${launch_env[@]}" --CMD-- "${cmd[@]}"
+
+  # Health check: wait up to 1.25s to catch immediate crashes (bad flags, missing libs, AppArmor sandbox).
+  local _w
+  for _w in 1 2 3 4 5; do
+    sleep 0.25
+    if [[ -f "$rc_file" ]] && ! scope_is_active "$primary_unit" && ! kill -0 "$SPAWN_PID" 2>/dev/null; then
+      break
+    fi
+  done
+
+  local alive_now=0
+  if [[ -n "$SPAWN_UNIT" ]] && scope_is_active "$SPAWN_UNIT"; then
+    alive_now=1
+  elif kill -0 -- "-${SPAWN_PGID}" 2>/dev/null || kill -0 "$SPAWN_PID" 2>/dev/null; then
+    alive_now=1
+  fi
+
+  if [[ "$alive_now" -eq 0 ]]; then
+    local crash_rc="1"
+    if [[ -f "$rc_file" ]]; then
+      crash_rc="$(tr -d ' \r\n' < "$rc_file" || true)"
+      rm -f "$rc_file"
+    fi
+    rm -f "$meta_file"
+    if [[ "$crash_rc" == "0" ]]; then
+      echo "WARN: '${app}' exited immediately with code 0 (possibly signaled an unmanaged instance)." >&2
+      if [[ -f "$log_file" && -s "$log_file" ]]; then
+        tail -n 15 "$log_file" >&2 || true
+      fi
+      return 0
+    fi
+    print_crash_diagnostics "$app" "${crash_rc:-1}" "$log_file"
+    return 1
+  fi
 
   cat >"$meta_file" <<EOF
 APP=${app}
 PROFILE=${profile}
-PID=${pid}
+PID=${SPAWN_PID}
+PGID=${SPAWN_PGID}
+UNIT=${SPAWN_UNIT}
 DISPLAY=${DISPLAY_TARGET}
 STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
 
-  echo "LAUNCHED app=${app} profile=${profile} pid=${pid} display=${DISPLAY_TARGET}"
+  echo "LAUNCHED app=${app} profile=${profile} pid=${SPAWN_PID} unit=${SPAWN_UNIT:-none} display=${DISPLAY_TARGET}"
 }
 
 cmd_apps() {
@@ -341,16 +573,21 @@ cmd_apps() {
 cmd_list() {
   prune_stale_state
   local found=0
-  local f app profile pid disp started
+  local f app profile pid unit disp started procs
   shopt -s nullglob
   for f in "${STATE_DIR}"/*.meta; do
     found=1
     app="$(awk -F= '$1=="APP" {print $2; exit}' "$f")"
     profile="$(awk -F= '$1=="PROFILE" {print $2; exit}' "$f")"
     pid="$(awk -F= '$1=="PID" {print $2; exit}' "$f")"
+    unit="$(awk -F= '$1=="UNIT" {print $2; exit}' "$f" || true)"
     disp="$(awk -F= '$1=="DISPLAY" {print $2; exit}' "$f")"
     started="$(awk -F= '$1=="STARTED_AT" {print $2; exit}' "$f")"
-    printf '%-16s profile=%-14s pid=%-7s display=%-5s started=%s\n' "$app" "$profile" "$pid" "$disp" "$started"
+    procs=""
+    if [[ -n "$unit" ]] && scope_is_active "$unit"; then
+      procs=" procs=$(scope_proc_count "$unit")"
+    fi
+    printf '%-16s profile=%-14s pid=%-7s display=%-5s started=%s%s\n' "$app" "$profile" "$pid" "$disp" "$started" "$procs"
   done
   shopt -u nullglob
   if [[ "$found" -eq 0 ]]; then
@@ -358,14 +595,53 @@ cmd_list() {
   fi
 }
 
+stop_unit_and_subunits() {
+  local key="$1"
+  local primary_unit
+  primary_unit="$(unit_name_for_key "$key")"
+  local stopped_any=0
+  local u
+
+  if scope_is_active "$primary_unit"; then
+    systemctl --user stop "$primary_unit" 2>/dev/null || true
+    stopped_any=1
+  fi
+  while IFS= read -r u; do
+    [[ -n "$u" ]] || continue
+    systemctl --user stop "$u" 2>/dev/null || true
+    stopped_any=1
+  done < <(list_active_app_scopes "devinfra-app-${key}-w")
+
+  return $((stopped_any == 1 ? 0 : 1))
+}
+
 stop_meta_file() {
   local meta_file="$1"
-  local app profile pid
+  local key app profile pid pgid unit
+  key="$(basename "$meta_file" .meta)"
   app="$(awk -F= '$1=="APP" {print $2; exit}' "$meta_file" || true)"
   profile="$(awk -F= '$1=="PROFILE" {print $2; exit}' "$meta_file" || true)"
   pid="$(awk -F= '$1=="PID" {print $2; exit}' "$meta_file" || true)"
+  pgid="$(awk -F= '$1=="PGID" {print $2; exit}' "$meta_file" || true)"
+  unit="$(awk -F= '$1=="UNIT" {print $2; exit}' "$meta_file" || true)"
 
-  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+  local stopped=0
+  if stop_unit_and_subunits "$key"; then
+    stopped=1
+  fi
+
+  if [[ -n "$pgid" && "$pgid" =~ ^[0-9]+$ ]] && kill -0 -- "-${pgid}" 2>/dev/null; then
+    kill -TERM -- "-${pgid}" 2>/dev/null || true
+    local i
+    for i in $(seq 1 40); do
+      kill -0 -- "-${pgid}" 2>/dev/null || break
+      sleep 0.25
+    done
+    if kill -0 -- "-${pgid}" 2>/dev/null; then
+      kill -KILL -- "-${pgid}" 2>/dev/null || true
+    fi
+    stopped=1
+  elif [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
     kill -TERM "$pid" 2>/dev/null || true
     local i
     for i in $(seq 1 40); do
@@ -375,9 +651,13 @@ stop_meta_file() {
     if kill -0 "$pid" 2>/dev/null; then
       kill -KILL "$pid" 2>/dev/null || true
     fi
-    echo "STOPPED app=${app} profile=${profile} pid=${pid}"
+    stopped=1
   fi
-  rm -f "$meta_file"
+
+  if [[ "$stopped" -eq 1 ]]; then
+    echo "STOPPED app=${app} profile=${profile} pid=${pid:-scope} unit=${unit:-none}"
+  fi
+  rm -f "$meta_file" "${STATE_DIR}/${key}.rc"
 }
 
 cmd_stop() {
@@ -404,24 +684,35 @@ cmd_stop() {
   validate_profile_name "$profile"
   local safe_app
   safe_app="$(sanitize_state_token "$app")"
-  local meta_file="${STATE_DIR}/${safe_app}__${profile}.meta"
-  if [[ ! -f "$meta_file" ]]; then
-    echo "Not running: app=${app} profile=${profile}"
+  local key="${safe_app}__${profile}"
+  local meta_file="${STATE_DIR}/${key}.meta"
+  if [[ -f "$meta_file" ]]; then
+    stop_meta_file "$meta_file"
     return 0
   fi
-  stop_meta_file "$meta_file"
+  if stop_unit_and_subunits "$key"; then
+    echo "STOPPED app=${app} profile=${profile} (via systemd scope)"
+    return 0
+  fi
+  echo "Not running: app=${app} profile=${profile}"
 }
 
 cmd_stop_all() {
   prune_stale_state
   local stopped=0
-  local f
+  local f u
   shopt -s nullglob
   for f in "${STATE_DIR}"/*.meta; do
     stop_meta_file "$f"
     stopped=1
   done
   shopt -u nullglob
+  while IFS= read -r u; do
+    [[ -n "$u" ]] || continue
+    systemctl --user stop "$u" 2>/dev/null || true
+    echo "STOPPED orphan scope=${u}"
+    stopped=1
+  done < <(list_active_app_scopes "devinfra-app-")
   if [[ "$stopped" -eq 0 ]]; then
     echo "No managed GUI applications were running."
   else
@@ -429,8 +720,92 @@ cmd_stop_all() {
   fi
 }
 
+cmd_restart() {
+  local app="${1:-}"
+  shift || true
+  if [[ -z "$app" ]]; then
+    usage >&2
+    exit 2
+  fi
+  local profile="default"
+  local -a orig_args=("$@")
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --profile)
+        profile="${2:-}"
+        shift 2
+        ;;
+      --)
+        break
+        ;;
+      --url)
+        shift 2
+        ;;
+      *)
+        shift
+        ;;
+    esac
+  done
+  cmd_stop "$app" --profile "$profile"
+  cmd_launch "$app" "${orig_args[@]}"
+}
+
+cmd_logs() {
+  local app="${1:-}"
+  shift || true
+  if [[ -z "$app" ]]; then
+    usage >&2
+    exit 2
+  fi
+  local profile="default"
+  local lines="60"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --profile)
+        profile="${2:-}"
+        shift 2
+        ;;
+      --lines)
+        lines="${2:-60}"
+        shift 2
+        ;;
+      *)
+        echo "ERROR: Unknown argument '$1'." >&2
+        exit 2
+        ;;
+    esac
+  done
+  validate_app_name "$app"
+  validate_profile_name "$profile"
+  if [[ ! "$lines" =~ ^[0-9]{1,4}$ ]]; then
+    lines="60"
+  fi
+  local safe_app
+  safe_app="$(sanitize_state_token "$app")"
+  local log_file="${STATE_DIR}/${safe_app}__${profile}.log"
+  if [[ ! -f "$log_file" ]]; then
+    echo "No log file found yet for app=${app} profile=${profile} (${log_file})."
+    return 0
+  fi
+  tail -n "$lines" "$log_file"
+}
+
+cmd_clients() {
+  if ! command -v xpra >/dev/null 2>&1; then
+    echo "0"
+    return 0
+  fi
+  local cnt
+  cnt="$(xpra info "${DISPLAY_TARGET}" 2>/dev/null | awk -F= '$1=="clients" {print $2; exit}' || true)"
+  if [[ "$cnt" =~ ^[0-9]+$ ]]; then
+    echo "$cnt"
+  else
+    echo "0"
+  fi
+}
+
 cmd_status() {
-  echo "transport=${GUI_TRANSPORT} display=${DISPLAY_TARGET}"
+  echo "transport=${GUI_TRANSPORT} display=${DISPLAY_TARGET} attached_clients=$(cmd_clients)"
   systemctl --user is-active "xpra@${XPRA_DISPLAY_NUM}.service" || true
   cmd_list
 }
@@ -438,12 +813,15 @@ cmd_status() {
 subcmd="${1:-}"
 shift || true
 case "$subcmd" in
-  launch)   cmd_launch "$@" ;;
-  apps)     cmd_apps ;;
-  list)     cmd_list ;;
-  stop)     cmd_stop "$@" ;;
-  stop-all) cmd_stop_all ;;
-  status)   cmd_status ;;
+  launch|run) cmd_launch "$@" ;;
+  restart)    cmd_restart "$@" ;;
+  logs)       cmd_logs "$@" ;;
+  apps)       cmd_apps ;;
+  list)       cmd_list ;;
+  stop)       cmd_stop "$@" ;;
+  stop-all)   cmd_stop_all ;;
+  clients)    cmd_clients ;;
+  status)     cmd_status ;;
   -h|--help|"")
     usage
     [[ -n "$subcmd" ]] || exit 2

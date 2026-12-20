@@ -197,8 +197,9 @@ p.write_text("\n".join(out) + "\n")
     }
 
     { $_ -in @("update", "strict", "direct", "start", "stop", "restart") } {
-        $guardArgs = if ($Action -eq "direct") { "apply --bootstrap-dns" } else { "apply" }
-        $rc = Invoke-AdminSsh -Command "set -euo pipefail; sudo vpn-ctl $Action; sudo /usr/local/sbin/devinfra-lan-guard.sh $guardArgs"
+        $guardArgs = if ($Action -in @("direct", "stop")) { "apply --bootstrap-dns" } else { "apply" }
+        $flushDns  = if ($Action -in @("direct", "stop")) { "; sudo resolvectl flush-caches 2>/dev/null || true" } else { "" }
+        $rc = Invoke-AdminSsh -Command "set -euo pipefail; sudo vpn-ctl $Action; sudo /usr/local/sbin/devinfra-lan-guard.sh $guardArgs$flushDns"
         if ($rc -ne 0) { exit $rc }
         if ($Action -in @("start", "restart") -and $Config["VPN_AUTO_SYNC_TZ"] -eq "1") {
             Invoke-TzSync

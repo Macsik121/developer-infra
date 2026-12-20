@@ -236,10 +236,11 @@ if not sys_xpra_env.exists():
     sys_xpra_env.write_text(
         "# Managed by vmadmin (root:root 0644) - unprivileged dev cannot modify server flags.\n"
         f"XPRA_CLIPBOARD_FLAG={clip_flag}\n"
+        "XPRA_SPEAKER_FLAG=--speaker=off\n"
     )
     os.chown(sys_xpra_env, 0, 0)
     os.chmod(sys_xpra_env, 0o644)
-    print(f"CREATED {sys_xpra_env} ({clip_flag})")
+    print(f"CREATED {sys_xpra_env} ({clip_flag}, --speaker=off)")
 
 subprocess.run(["systemctl", "daemon-reload"], check=False)
 subprocess.run(["/usr/local/sbin/devinfra-lan-guard.sh", "apply"], check=True)
@@ -255,7 +256,27 @@ if vm_conf.is_file():
 if pathlib.Path("/usr/local/sbin/install-waterfox.sh").is_file():
     subprocess.run(["/usr/local/sbin/install-waterfox.sh", "--apply-policy", wf_preset], check=False)
 try:
-    dev_uid = pwd.getpwnam("dev").pw_uid
+    dev_pw = pwd.getpwnam("dev")
+    dev_uid, dev_gid = dev_pw.pw_uid, dev_pw.pw_gid
+    kr_dir = pathlib.Path("/home/dev/.local/share/keyrings")
+    kr_file = kr_dir / "Default_keyring.keyring"
+    if not kr_file.exists():
+        kr_dir.mkdir(parents=True, exist_ok=True)
+        os.chown(kr_dir, dev_uid, dev_gid)
+        os.chmod(kr_dir, 0o700)
+        (kr_dir / "default").write_text("Default_keyring")
+        kr_file.write_text(
+            "[keyring]\n"
+            "display-name=Default keyring\n"
+            "ctime=0\n"
+            "mtime=0\n"
+            "lock-on-idle=false\n"
+            "lock-after=false\n"
+        )
+        for p_kr in (kr_dir / "default", kr_file):
+            os.chown(p_kr, dev_uid, dev_gid)
+            os.chmod(p_kr, 0o600)
+        print(f"CREATED {kr_file} (unlocked headless dev keyring)")
     rdir = f"/run/user/{dev_uid}"
     if os.path.isdir(rdir):
         subprocess.run(
@@ -264,6 +285,13 @@ try:
              "systemctl", "--user", "daemon-reload"],
             check=False,
         )
+        if pathlib.Path("/usr/lib/systemd/user/gnome-keyring-daemon.socket").is_file():
+            subprocess.run(
+                ["runuser", "-u", "dev", "--", "env", f"XDG_RUNTIME_DIR={rdir}",
+                 f"DBUS_SESSION_BUS_ADDRESS=unix:path={rdir}/bus",
+                 "systemctl", "--user", "enable", "--now", "gnome-keyring-daemon.socket"],
+                check=False,
+            )
 except KeyError:
     pass
 print("SYNC_GUEST_OK")

@@ -54,6 +54,7 @@ RELEASE_EXPECTED_FILES = sorted(
         "devvm.env.example",
         "docs/ADR-001-hyperv-vm-first.md",
         "docs/SPEC-v3-vm-first.md",
+        "docs/TROUBLESHOOTING-AND-CHANGELOG.md",
         "tests/test_vm_infra.py",
     ]
     + GUEST_ALL_FILES
@@ -173,6 +174,9 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("raw.githubusercontent.com/Xpra-org/xpra/master/packaging/repos/noble/xpra-lts.sources", ud)
         self.assertIn("xpra xpra-x11 xserver-xorg-video-dummy", ud)
         self.assertIn("/etc/devinfra/xpra.env", ud)
+        self.assertIn("gnome-keyring", ud)
+        self.assertIn("libsecret-tools", ud)
+        self.assertIn("Default_keyring.keyring", ud)
         self.assertNotIn("sudo: false", ud)
 
         dev_section = ud.split("name: dev", 1)[1].split("package_update:", 1)[0]
@@ -238,6 +242,8 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn('-s "$gw" --dport 22', script)
         self.assertIn('--bootstrap-dns', script)
         self.assertIn('VPN_ENV_FILE="${DEVINFRA_VPN_ENV:-/etc/devinfra-vpn/vpn.env}"', script)
+        self.assertIn('/run/devinfra-vpn/mode', script)
+        self.assertIn('"$vpn_mode" == "direct"', script)
         self.assertIn('-o "$iface" -d "$cidr" -j DROP', script)
         self.assertIn('-i "$iface" -s "$cidr" -j DROP', script)
         for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"):
@@ -255,6 +261,7 @@ class TestVmInfraV2(unittest.TestCase):
             "--microphone=off",
             "--speaker=off",
             "--av-sync=no",
+            "--system-tray=no",
             "--mdns=no",
             "--bind=auto",
             "EnvironmentFile=-/etc/devinfra/xpra.env",
@@ -280,9 +287,17 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("--file-transfer=no", app_ps1)
         self.assertIn("--webcam=no", app_ps1)
         self.assertIn('"run"', app_ps1)
+        self.assertIn('"restart"', app_ps1)
+        self.assertIn('"logs"', app_ps1)
+        self.assertIn('"policy"', app_ps1)
+        self.assertIn("clipboard-on", app_ps1)
+        self.assertIn("audio-on", app_ps1)
+        self.assertIn("mode = sys.argv[2]", app_ps1)
         self.assertIn('"apps"', app_ps1)
         self.assertIn('"attach"', app_ps1)
         self.assertIn('"detach"', app_ps1)
+        self.assertIn("Stop-XpraProcessTree", app_ps1)
+        self.assertIn("Get-GuestXpraClientCount", app_ps1)
         self.assertIn("Get-RunningXpraClientPid", app_ps1)
         self.assertIn("Start-Process", app_ps1)
         self.assertIn("$AppArgs", app_ps1)
@@ -303,15 +318,22 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("resolve_waterfox_bin", guest_appctl)
         self.assertIn("resolve_custom_app", guest_appctl)
         self.assertIn("cmd_apps()", guest_appctl)
+        self.assertIn("systemd-run --user --scope", guest_appctl)
+        self.assertIn("print_crash_diagnostics", guest_appctl)
+        self.assertIn("LIVE session at", guest_appctl)
         self.assertIn("PULSE_SERVER=unix:${xpra_pulse_sock}", guest_appctl)
         self.assertIn("PULSE_SINK=Xpra-Speaker", guest_appctl)
+        self.assertIn("XDG_SESSION_TYPE=x11", guest_appctl)
+        self.assertIn("GTK_USE_PORTAL=0", guest_appctl)
+        self.assertIn("NO_AT_BRIDGE=1", guest_appctl)
         self.assertIn("QT_QPA_PLATFORM=xcb", guest_appctl)
         self.assertIn("ELECTRON_OZONE_PLATFORM_HINT=x11", guest_appctl)
-        for sub in ("launch", "apps", "list", "stop", "stop-all"):
+        for sub in ("launch|run", "restart", "logs", "apps", "list", "stop", "stop-all", "clients"):
             self.assertIn(f"{sub})", guest_appctl)
 
         app_inst = (REPO_ROOT / "vm/guest/bin/devinfra-app-install.sh").read_text(encoding="utf-8")
         self.assertIn('APPS_DIR="/etc/devinfra/apps.d"', app_inst)
+        self.assertIn("--disable-dev-shm-usage", app_inst)
         self.assertIn("detect_bin_from_package", app_inst)
         self.assertIn("local run_as_dev=1", app_inst)
         self.assertIn("--as-root)", app_inst)
@@ -322,6 +344,7 @@ class TestVmInfraV2(unittest.TestCase):
         run_ps1 = (REPO_ROOT / "run-env.ps1").read_text(encoding="utf-8")
         self.assertIn('"sync-guest"', run_ps1)
         self.assertIn("SYNC_GUEST_OK", run_ps1)
+        self.assertIn("Default_keyring.keyring", run_ps1)
         self.assertIn("Run '.\\run-env.ps1 destroy' first to recreate from scratch", run_ps1)
 
     def test_hyperv_and_image_p0_2_st4_st6_contracts(self):
@@ -356,6 +379,7 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn('"VPN_ALLOW_LAN": "1"', vpn)
         self.assertIn("chmod 0600 /etc/devinfra-vpn/vpn.env", vpn)
         self.assertIn("sudo vpn-ctl direct >/dev/null 2>&1 || true", vpn)
+        self.assertIn('@("direct", "stop")', vpn)
         self.assertIn("/usr/local/sbin/sync-exit-tz.sh", vpn)
         self.assertIn("/usr/local/sbin/devinfra-lan-guard.sh apply", vpn)
 
@@ -381,6 +405,7 @@ class TestVmInfraV2(unittest.TestCase):
 
         lic = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
         self.assertIn("MIT License", lic)
+        self.assertTrue((REPO_ROOT / "docs/TROUBLESHOOTING-AND-CHANGELOG.md").is_file())
 
     def test_release_zip_clean_v3_layout(self):
         zips = [REPO_ROOT / p for p in ("developer-infra-build.zip", "public/developer-infra-build.zip")]

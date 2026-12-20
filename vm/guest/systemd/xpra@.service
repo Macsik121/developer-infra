@@ -28,6 +28,7 @@ ExecStart=/usr/bin/xpra start :%i \
   ${XPRA_SPEAKER_FLAG} \
   --av-sync=no \
   --notifications=no \
+  --system-tray=no \
   --exit-with-children=no
 ExecStop=-/usr/local/bin/app-ctl stop-all
 ExecStop=/usr/bin/xpra stop :%i

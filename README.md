@@ -2,9 +2,10 @@
 
 > **Аппаратно-изолированная рабочая среда Linux на Windows 11 Pro**, которая живёт в терминале, почти не тратит память в простое и открывает нужные Linux-приложения в отдельных окнах прямо на рабочем столе Windows — с принудительным VPN-туннелем, блокировкой домашней сети и разделением прав.
 
-- **Архитектурные документы:**
+- **Архитектурные документы и журнал решений:**
   - [`docs/ADR-001-hyperv-vm-first.md`](./docs/ADR-001-hyperv-vm-first.md) — журнал архитектурных решений (`D1–D26`)
   - [`docs/SPEC-v3-vm-first.md`](./docs/SPEC-v3-vm-first.md) — спецификация, модель угроз, сетевой контракт и матрица верификации `V2`/`V3`
+  - [`docs/TROUBLESHOOTING-AND-CHANGELOG.md`](./docs/TROUBLESHOOTING-AND-CHANGELOG.md) — исторический журнал всех выявленных багов (`V3`), их первопричин, фиксов и готовых команд восстановления
 
 ---
 
@@ -182,8 +183,9 @@ ssh -i C:\devinfra-vm\keys\devinfra-lite_vmadmin_ed25519 "vmadmin@$ip"
 .\app-ctl.ps1 waterfox
 .\app-ctl.ps1 waterfox -Profile work -Url https://example.com
 
-# Запустить с включённым разделяемым буфером обмена (если включён на сервере в ~/.config/devinfra/xpra.env)
+# Запустить с включённым разделяемым буфером обмена / звуком (после .\app-ctl.ps1 policy clipboard-on / audio-on)
 .\app-ctl.ps1 waterfox -Clipboard
+.\app-ctl.ps1 waterfox -Clipboard -Audio
 
 # Запустить встроенный терминал xterm в отдельном окне
 .\app-ctl.ps1 terminal
@@ -193,10 +195,9 @@ ssh -i C:\devinfra-vm\keys\devinfra-lite_vmadmin_ed25519 "vmadmin@$ip"
 .\app-ctl.ps1 run vscode
 
 # Многооконный режим работает АВТОМАТИЧЕСКИ:
-# Xpra запускается в фоне (иконка в трее Windows) и не блокирует PowerShell.
-# Все последующие вызовы .\app-ctl.ps1 waterfox / run <alias> / terminal сами
-# переиспользуют активную сессию Xpra — окна держатся на рабочем столе Windows
-# одновременно, даже если вы закроете терминал PowerShell.
+# Xpra запускается в фоне (иконка в трее Windows), проверяет живое подключение на :100
+# и сам переподключается при смене IP/флагов. Все окна держатся на рабочем столе
+# Windows одновременно, даже если вы закроете терминал PowerShell.
 
 # Вернуть все открытые в VM окна на экран / свернуть локальный клиент Xpra:
 .\app-ctl.ps1 attach
@@ -205,11 +206,18 @@ ssh -i C:\devinfra-vm\keys\devinfra-lite_vmadmin_ed25519 "vmadmin@$ip"
 # Для отладки Xpra с выводом логов прямо в терминал:
 .\app-ctl.ps1 attach -Foreground
 
-# Посмотреть запущенные GUI-процессы и статус Xpra
+# Посмотреть запущенные GUI-процессы, логи конкретного приложения или перезапустить залипшее приложение:
 .\app-ctl.ps1 list
 .\app-ctl.ps1 status
+.\app-ctl.ps1 logs vscode
+.\app-ctl.ps1 restart vscode
 
-# Закрыть конкретное приложение или все сразу
+# Безопасное управление серверными флагами Xpra (/etc/devinfra/xpra.env через vmadmin):
+.\app-ctl.ps1 policy show
+.\app-ctl.ps1 policy clipboard-on      # или clipboard-off
+.\app-ctl.ps1 policy audio-on          # сам доставит PulseAudio/GStreamer и включит --speaker=on
+
+# Закрыть конкретное приложение (всю cgroup-ветку) или все сразу:
 .\app-ctl.ps1 stop telegram
 .\app-ctl.ps1 stop-all
 ```
@@ -272,23 +280,21 @@ sudo /usr/local/sbin/devinfra-app-install.sh remove telegram --purge
 ```powershell
 $ip = (Get-VMNetworkAdapter -VMName devinfra-lite).IPAddresses | Where-Object { $_ -match '^\d+\.' } | Select-Object -First 1
 
-# Скачать файл из VM на Windows
-scp -i C:\devinfra-vm\keys\devinfra-lite_dev_ed25519 "dev@${ip}:/home/dev/Downloads/file.zip" "$env:USERPROFILE\Downloads\"
+# Скачать файл из VM на Windows (без обратного слэша перед закрывающей кавычкой!)
+scp -i C:\devinfra-vm\keys\devinfra-lite_dev_ed25519 "dev@${ip}:/home/dev/Downloads/file.zip" "$env:USERPROFILE\Downloads"
 
 # Отправить файл с Windows в VM
-scp -i C:\devinfra-vm\keys\devinfra-lite_dev_ed25519 "C:\path\to\file.deb" "dev@${ip}:/home/dev/Downloads/"
+scp -i C:\devinfra-vm\keys\devinfra-lite_dev_ed25519 "C:\path\to\file.deb" "dev@${ip}:/home/dev/Downloads"
 ```
 
-**Разделяемый буфер обмена и вывод звука (опционально):** по умолчанию отключены с обеих сторон (микрофон всегда выключен). Настройки Xpra-сервера хранятся в root-owned файле **`/etc/devinfra/xpra.env`** (`0644 root:root`, чтобы `dev` не мог ослабить защиту):
-- Для **вывода звука** из VM на динамики Windows сначала доустановите в VM (`vmadmin`) аудио-пакеты Xpra + PulseAudio + GStreamer:
-  ```bash
-  sudo apt-get update && sudo apt-get install -y --no-install-recommends xpra-audio pulseaudio pulseaudio-utils gstreamer1.0-pulseaudio gstreamer1.0-plugins-base gstreamer1.0-plugins-good python3-gst-1.0
-  ```
-- Пропишите нужные флаги в `/etc/devinfra/xpra.env` от `vmadmin`:
-  ```bash
-  printf 'XPRA_CLIPBOARD_FLAG=--clipboard=yes\nXPRA_SPEAKER_FLAG=--speaker=on\n' | sudo tee /etc/devinfra/xpra.env
-  ```
-- Перезапустите VM (`down` → `up`) и передавайте `-Clipboard` / `-Audio` в `.\app-ctl.ps1` (или выставьте `XPRA_CLIPBOARD_DEFAULT=1` / `XPRA_SPEAKER_DEFAULT=1` в `devvm.env`).
+**Разделяемый буфер обмена и вывод звука (опционально):** по умолчанию отключены с обеих сторон (микрофон всегда выключен). Настройки Xpra-сервера хранятся в root-owned файле **`/etc/devinfra/xpra.env`** (`0644 root:root`, чтобы `dev` не мог ослабить защиту). Управляйте ими безопасно через `.\app-ctl.ps1 policy`:
+```powershell
+.\app-ctl.ps1 policy clipboard-on   # разрешить буфер обмена на сервере
+.\app-ctl.ps1 policy audio-on       # доустановить PulseAudio/GStreamer и разрешить звук на сервере
+.\run-env.ps1 down; .\run-env.ps1 up
+.\app-ctl.ps1 waterfox -Clipboard -Audio
+```
+*(Для постоянного включения на стороне клиента задайте `XPRA_CLIPBOARD_DEFAULT=1` / `XPRA_SPEAKER_DEFAULT=1` в `devvm.env`. При смене флагов клиент Xpra переподключается автоматически без закрытия окон VM.)*
 
 ---
 

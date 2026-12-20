@@ -187,11 +187,17 @@ apply_guard() {
   iptables -t "$TABLE" -A "$CHAIN_OUT" -o "$iface" -p tcp --sport 22 -d "$gw" -j RETURN
   # Allow encrypted ubuntu-vpn underlay packets marked with fwmark 0xff
   iptables -t "$TABLE" -A "$CHAIN_OUT" -m mark --mark "$VPN_FWMARK" -j RETURN
-  # P0-1: Allow DNS to $GW strictly during initial pre-VPN bootstrap (before vpn.env exists)
-  # or when explicitly requested via --bootstrap-dns (e.g. during vpn-ctl setup/direct).
-  # Once /etc/devinfra-vpn/vpn.env exists, never leave $gw:53 open after reboot!
+  # P0-1: Allow DNS to $GW strictly when sing-tun is inactive AND one of:
+  #   - initial pre-VPN bootstrap (before /etc/devinfra-vpn/vpn.env exists),
+  #   - explicit --bootstrap-dns flag (during vpn-ctl setup/direct/stop), or
+  #   - ubuntu-vpn was intentionally put into root-owned `direct` mode (/run/devinfra-vpn/mode).
+  # In `strict` mode (including after reboot), $gw:53 stays 100% blocked (zero DNS leak).
+  local vpn_mode=""
+  if [[ -r /run/devinfra-vpn/mode ]]; then
+    vpn_mode="$(tr -d '[:space:]' < /run/devinfra-vpn/mode 2>/dev/null || true)"
+  fi
   local dns_bootstrap_applied="0"
-  if [[ "$vpn_active" == "0" && ( "$allow_bootstrap_dns" == "1" || ! -f "$VPN_ENV_FILE" ) ]]; then
+  if [[ "$vpn_active" == "0" && ( "$allow_bootstrap_dns" == "1" || ! -f "$VPN_ENV_FILE" || "$vpn_mode" == "direct" ) ]]; then
     iptables -t "$TABLE" -A "$CHAIN_OUT" -o "$iface" -p udp -d "$gw" --dport 53 -j RETURN
     iptables -t "$TABLE" -A "$CHAIN_OUT" -o "$iface" -p tcp -d "$gw" --dport 53 -j RETURN
     dns_bootstrap_applied="1"
