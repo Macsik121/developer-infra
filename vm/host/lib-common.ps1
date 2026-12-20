@@ -204,6 +204,8 @@ function Ensure-DevSshConfig {
         "    BatchMode yes",
         "    StrictHostKeyChecking accept-new",
         "    UserKnownHostsFile `"$knownSafe`"",
+        "    Ciphers aes128-gcm@openssh.com,aes256-gcm@openssh.com,chacha20-poly1305@openssh.com",
+        "    Compression no",
         "    ConnectTimeout 8",
         "    ServerAliveInterval 15",
         "    ServerAliveCountMax 3",

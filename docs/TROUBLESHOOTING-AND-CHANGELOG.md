@@ -240,6 +240,44 @@
 
 ---
 
+## Инцидент #12 — Окно ошибки `cx_Freeze: PermissionError: ...\AppData\Local\Xpra\Xpra.log` при открытии второго окна
+
+- **Симптом:** когда уже открыто одно окно (Waterfox или установленное приложение) и запускается второе окно через `.\app-ctl.ps1`, всплывает системное окно ошибки Windows:
+  `cx_Freeze: Python error in main script` → `xpra/platform/win32/__init__.py:239` → `PermissionError: [Errno 13] Permission denied: 'C:\Users\<кириллица>\AppData\Local\Xpra\Xpra.log'`.
+- **Причина (3 совпавших фактора):**
+  1. В Xpra 6.x `xpra info :100` хранит счётчик клиентов в `clients.total` / `client.0.*`, а не в плоском `clients=1`, из-за чего `app-ctl clients` возвращал `0` и `app-ctl.ps1` ошибочно считал активный вьювер отвалившимся при каждом запуске 2-го окна.
+  2. Если 1-е окно открывалось с `-Clipboard` / `-Audio`, а 2-е без этих флагов, `app-ctl.ps1` переподключал (убивал и перезапускал) уже рабочий Xpra-клиент.
+  3. При старте без консоли (`-WindowStyle Hidden`) Win32-модуль Xpra пытался перезаписать единый файл `%LOCALAPPDATA%\Xpra\Xpra.log` (ещё и в кириллическом профиле), который в этот момент был заблокирован первым экземпляром `Xpra`.
+- **Исправлено в коде:**
+  - `vm/guest/bin/app-ctl`: `cmd_clients()` теперь корректно парсит `clients`, `clients.total` и `client.<N>.*`.
+  - `app-ctl.ps1`: при открытии 2-го приложения активная Xpra-сессия **переиспользуется без перезапуска** (переподключение выполняется только при явном апгрейде флагов `-Clipboard`/`-Audio` или команде `attach`); перед перезапуском `Stop-XpraProcessTree` ждёт реального завершения процесса до 4с; выставляются `XPRA_REDIRECT_OUTPUT=0`, ASCII-каталог `XPRA_LOG_DIR=<DataDir>\xpra-logs` и уникальное имя `XPRA_LOG_FILENAME`.
+
+---
+
+## Инцидент #13 — Падение производительности Waterfox с ~50 FPS до постоянных 5 FPS
+
+- **Симптом:** браузер Waterfox (и окна Xpra в целом) деградируют с ~50 FPS до постоянных 5 FPS, прокрутка и перерисовка идут рывками.
+- **Первопричины (5 накладывающихся узких мест):**
+  1. **Программный x264/vpx видеокодер на VM без GPU + `--opengl=no` на Windows:** Xpra в режиме `auto` переключался на тяжёлое CPU-видеокодирование на 4 vCPU VM, а клиент на Windows рисовал каждый 1080p-кадр через CPU Cairo (`--opengl=no`) и софтверное масштабирование (`--desktop-scaling`).
+  2. **Медленный шифр OpenSSH:** по умолчанию OpenSSH выбирал `chacha20-poly1305` вместо аппаратного `aes128-gcm@openssh.com` (AES-NI быстрее в 3–5 раз).
+  3. **Waterfox на VM без GPU:** эмуляция OpenGL через Mesa `llvmpipe`, включённый `general.smoothScroll` (15–30 полных перерисовок окна на один щелчок колеса мыши), CSS-анимации и отключённый дисковый кэш (`browser.cache.disk.enable=false`).
+  4. **Трэшинг `zram` + фоновые таймеры Ubuntu:** при дефолтном `vm.swappiness=60` и множестве восстановленных вкладок/Electron-процессов активная память браузера уходила в `zram` (`zstd` сжатие/распаковка на каждом page-fault), плюс случайные пики `apt-daily` / `snapd`.
+  5. **Активный аудио-пайплайн (`--speaker=on`):** PulseAudio + GStreamer постоянно потребляют CPU в VM, даже если звук не нужен.
+- **Исправлено в коде:**
+  - `vm/guest/systemd/xpra@.service`: `--video-encoders=none --csc-modules=none --min-speed=80 --bandwidth-limit=0` (убирает тяжёлый софтверный x264/vpx на VM; работает быстрый `scroll` + `rgb/lz4` + SIMD `jpeg`/`webp`).
+  - `app-ctl.ps1` + `devvm.env.example`: `XPRA_OPENGL=probe` (аппаратный GPU Windows с автооткатом), `--desktop-scaling=off`, `--compress=1` (`lz4`), `--min-speed=80`, `--min-quality=55`, `--bandwidth-limit=0`.
+  - `vm/host/lib-common.ps1`: `Ciphers aes128-gcm@openssh.com,aes256-gcm@openssh.com,...` и `Compression no` в SSH-конфиге.
+  - `vm/guest/waterfox/policies.balanced.json`: нативный SIMD `gfx.webrender.software=true`, `layers.acceleration.disabled=true`, `general.smoothScroll=false`, `toolkit.cosmeticAnimations.enabled=false`, `ui.prefersReducedMotion=1`, `browser.cache.disk.enable=true`, `dom.ipc.processCount=4`, `browser.sessionstore.interval=60000`.
+  - `user-data.tmpl` + `run-env.ps1 sync-guest`: `/etc/sysctl.d/90-devinfra-perf.conf` (`vm.swappiness=15`, `vm.vfs_cache_pressure=50`) и отключение фоновых `apt-daily.timer`, `apt-daily-upgrade.timer`, `motd-news.timer`, `snapd`.
+- **Быстрая проверка загрузки VM (если FPS снова просел):**
+  ```bash
+  # Внутри VM (.\run-env.ps1 shell):
+  free -h; ps -eo pid,pcpu,pmem,comm --sort=-pcpu | head -n 12
+  ```
+  *(Если звук сейчас не нужен — отключите серверный PulseAudio командой `.\app-ctl.ps1 policy audio-off` + перезапуск VM; если OpenGL на конкретном драйвере Windows даёт артефакты — добавьте `XPRA_OPENGL=no` в `devvm.env`.)*
+
+---
+
 ## Заметки на будущее (Linux KVM / Rootless QEMU)
 
 - При добавлении Linux-хоста (`KVM/libvirt` или `Rootless QEMU` с user-mode SLIRP `-netdev user`) гостевой слой `vm/guest/` переносится почти 1-в-1; важно учесть 2 детали:

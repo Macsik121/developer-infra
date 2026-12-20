@@ -27,6 +27,10 @@ ExecStart=/usr/bin/xpra start :%i \
   --microphone=off \
   ${XPRA_SPEAKER_FLAG} \
   --av-sync=no \
+  --video-encoders=none \
+  --csc-modules=none \
+  --min-speed=80 \
+  --bandwidth-limit=0 \
   --notifications=no \
   --system-tray=no \
   --exit-with-children=no

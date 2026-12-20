@@ -140,6 +140,7 @@ class TestVmInfraV2(unittest.TestCase):
             "XPRA_CLIPBOARD_DEFAULT",
             "XPRA_SPEAKER_DEFAULT",
             "XPRA_WINDOW_TITLE_SUFFIX",
+            "XPRA_OPENGL",
             "WATERFOX_PRIVACY_PRESET",
             "WATERFOX_DEFAULT_PROFILE",
         ]
@@ -177,6 +178,8 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("gnome-keyring", ud)
         self.assertIn("libsecret-tools", ud)
         self.assertIn("Default_keyring.keyring", ud)
+        self.assertIn("/etc/sysctl.d/90-devinfra-perf.conf", ud)
+        self.assertIn("vm.swappiness=15", ud)
         self.assertNotIn("sudo: false", ud)
 
         dev_section = ud.split("name: dev", 1)[1].split("package_update:", 1)[0]
@@ -216,6 +219,9 @@ class TestVmInfraV2(unittest.TestCase):
 
         self.assertFalse(balanced["Preferences"]["privacy.resistFingerprinting"]["Value"])
         self.assertFalse(balanced["SanitizeOnShutdown"])
+        self.assertTrue(balanced["Preferences"]["gfx.webrender.software"]["Value"])
+        self.assertFalse(balanced["Preferences"]["general.smoothScroll"]["Value"])
+        self.assertTrue(balanced["Preferences"]["browser.cache.disk.enable"]["Value"])
         self.assertEqual(balanced["Preferences"]["browser.startup.page"]["Value"], 3)
         self.assertEqual(balanced["Preferences"]["browser.sessionstore.privacy_level"]["Value"], 0)
         self.assertTrue(strict["Preferences"]["privacy.resistFingerprinting"]["Value"])
@@ -261,6 +267,10 @@ class TestVmInfraV2(unittest.TestCase):
             "--microphone=off",
             "--speaker=off",
             "--av-sync=no",
+            "--video-encoders=none",
+            "--csc-modules=none",
+            "--min-speed=80",
+            "--bandwidth-limit=0",
             "--system-tray=no",
             "--mdns=no",
             "--bind=auto",
@@ -278,7 +288,11 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("ssh -F $sshCfgSafe", app_ps1)
         self.assertIn("--ssh=$sshCmd", app_ps1)
         self.assertIn("--title=@title@ $titleSuffix", app_ps1)
-        self.assertIn("--opengl=no", app_ps1)
+        self.assertIn("--opengl=$openglMode", app_ps1)
+        self.assertIn("--desktop-scaling=off", app_ps1)
+        self.assertIn("--compress=1", app_ps1)
+        self.assertIn("--min-speed=80", app_ps1)
+        self.assertIn("--bandwidth-limit=0", app_ps1)
         self.assertIn("--clipboard=no", app_ps1)
         self.assertIn("--speaker=off", app_ps1)
         self.assertIn("--speaker=on", app_ps1)
@@ -297,6 +311,9 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn('"attach"', app_ps1)
         self.assertIn('"detach"', app_ps1)
         self.assertIn("Stop-XpraProcessTree", app_ps1)
+        self.assertIn("Stop-AllSessionXpraClients", app_ps1)
+        self.assertIn("XPRA_REDIRECT_OUTPUT", app_ps1)
+        self.assertIn("XPRA_LOG_DIR", app_ps1)
         self.assertIn("Get-GuestXpraClientCount", app_ps1)
         self.assertIn("Get-RunningXpraClientPid", app_ps1)
         self.assertIn("Start-Process", app_ps1)
@@ -304,6 +321,8 @@ class TestVmInfraV2(unittest.TestCase):
 
         common_ps1 = (REPO_ROOT / "vm/host/lib-common.ps1").read_text(encoding="utf-8")
         self.assertIn("StrictHostKeyChecking accept-new", common_ps1)
+        self.assertIn("aes128-gcm@openssh.com", common_ps1)
+        self.assertIn("Compression no", common_ps1)
         self.assertIn("*S-1-5-32-545", common_ps1)
         self.assertIn("*S-1-1-0", common_ps1)
         self.assertIn("Get-ShortOrNormalPath", common_ps1)
@@ -319,6 +338,7 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("resolve_custom_app", guest_appctl)
         self.assertIn("cmd_apps()", guest_appctl)
         self.assertIn("systemd-run --user --scope", guest_appctl)
+        self.assertIn("clients.total", guest_appctl)
         self.assertIn("print_crash_diagnostics", guest_appctl)
         self.assertIn("LIVE session at", guest_appctl)
         self.assertIn("PULSE_SERVER=unix:${xpra_pulse_sock}", guest_appctl)

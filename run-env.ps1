@@ -242,6 +242,24 @@ if not sys_xpra_env.exists():
     os.chmod(sys_xpra_env, 0o644)
     print(f"CREATED {sys_xpra_env} ({clip_flag}, --speaker=off)")
 
+perf_sysctl = pathlib.Path("/etc/sysctl.d/90-devinfra-perf.conf")
+perf_sysctl.parent.mkdir(parents=True, exist_ok=True)
+perf_sysctl.write_text(
+    "# Lean interactive GUI / Xpra VM tuning (prevent premature zram swap thrashing)\n"
+    "vm.swappiness=15\n"
+    "vm.vfs_cache_pressure=50\n"
+    "vm.dirty_background_ratio=5\n"
+    "vm.dirty_ratio=15\n"
+)
+os.chown(perf_sysctl, 0, 0)
+os.chmod(perf_sysctl, 0o644)
+subprocess.run(["sysctl", "--system"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+subprocess.run(
+    ["systemctl", "disable", "--now",
+     "apt-daily.timer", "apt-daily-upgrade.timer", "motd-news.timer", "snapd.service", "snapd.socket"],
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+)
+
 subprocess.run(["systemctl", "daemon-reload"], check=False)
 subprocess.run(["/usr/local/sbin/devinfra-lan-guard.sh", "apply"], check=True)
 wf_preset = "balanced"

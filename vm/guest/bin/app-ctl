@@ -795,8 +795,24 @@ cmd_clients() {
     echo "0"
     return 0
   fi
+  local info
+  info="$(xpra info "${DISPLAY_TARGET}" 2>/dev/null || true)"
+  if [[ -z "$info" ]]; then
+    echo "0"
+    return 0
+  fi
   local cnt
-  cnt="$(xpra info "${DISPLAY_TARGET}" 2>/dev/null | awk -F= '$1=="clients" {print $2; exit}' || true)"
+  cnt="$(printf '%s\n' "$info" | awk -F= '
+    $1=="clients" && $2 ~ /^[0-9]+$/ { print $2; found=1; exit }
+    $1=="clients.total" && $2 ~ /^[0-9]+$/ { total=$2 }
+    $1 ~ /^client\.[0-9]+\./ { split($1, a, "."); seen[a[2]]=1 }
+    END {
+      if (found) exit
+      if (total != "") { print total; exit }
+      n = 0; for (k in seen) n++
+      print n
+    }
+  ')"
   if [[ "$cnt" =~ ^[0-9]+$ ]]; then
     echo "$cnt"
   else

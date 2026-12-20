@@ -89,7 +89,7 @@ $XpraErrLog    = Join-Path $Paths.DataDir ("xpra-{0}.err.log" -f $VmName)
 function Stop-XpraProcessTree {
     param([Parameter(Mandatory)][int]$ProcessId)
     if ($ProcessId -le 0) { return }
-    # Terminate Xpra and its child ssh.exe together so redirected log files are released immediately.
+    # Terminate Xpra and its child ssh.exe together so redirected log files & Xpra.log are released immediately.
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
@@ -101,6 +101,13 @@ function Stop-XpraProcessTree {
         $ErrorActionPreference = $prevEap
     }
     Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue
+    $deadline = (Get-Date).AddSeconds(4)
+    while ((Get-Date) -lt $deadline) {
+        if (-not (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)) {
+            break
+        }
+        Start-Sleep -Milliseconds 150
+    }
 }
 
 function Get-RunningXpraClientPid {
@@ -150,13 +157,13 @@ function Get-GuestXpraClientCount {
     param([Parameter(Mandatory)][string]$Ip)
     $ssh = Get-Command ssh.exe -ErrorAction SilentlyContinue
     if (-not $ssh) { return -1 }
-    $args = @(Get-SshBaseArgs -KeyPath $Paths.DevKeyPath -KnownHostsPath $Paths.KnownHostsPath)
-    $args += "dev@${Ip}"
-    $args += "/usr/local/bin/app-ctl clients"
+    $sshArgs = @(Get-SshBaseArgs -KeyPath $Paths.DevKeyPath -KnownHostsPath $Paths.KnownHostsPath)
+    $sshArgs += "dev@${Ip}"
+    $sshArgs += "/usr/local/bin/app-ctl clients"
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $out = (& $ssh.Source @args 2>$null)
+        $out = (& $ssh.Source @sshArgs 2>$null)
         $rc = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap
@@ -181,15 +188,31 @@ function Format-WinArgString {
     return ($parts -join ' ')
 }
 
+function Stop-AllSessionXpraClients {
+    param([Parameter(Mandatory)][string]$DisplayNum)
+    try {
+        $procs = Get-CimInstance Win32_Process -Filter "Name LIKE 'Xpra%.exe'" -ErrorAction SilentlyContinue
+        foreach ($p in @($procs)) {
+            if ($p.CommandLine -and $p.CommandLine.Contains("ssh://dev@") -and $p.CommandLine.Contains("/${DisplayNum}")) {
+                Stop-XpraProcessTree -ProcessId ([int]$p.ProcessId)
+            }
+        }
+    } catch {
+        # Best effort only
+    }
+}
+
 function Connect-XpraTransport {
     param(
         [Parameter(Mandatory)][string]$Ip,
-        [switch]$ForceForeground
+        [switch]$ForceForeground,
+        [switch]$AllowFlagDowngrade
     )
 
     $displayNum  = ($Config["XPRA_DISPLAY"] -replace '^:', '')
     $titleSuffix = $Config["XPRA_WINDOW_TITLE_SUFFIX"]
     $encoding    = if ([string]::IsNullOrWhiteSpace($Config["XPRA_ENCODING"])) { "auto" } else { $Config["XPRA_ENCODING"] }
+    $openglMode  = if ($Config.ContainsKey("XPRA_OPENGL") -and -not [string]::IsNullOrWhiteSpace($Config["XPRA_OPENGL"])) { $Config["XPRA_OPENGL"] } else { "probe" }
     $clipFlag    = if ($Clipboard -or $Config["XPRA_CLIPBOARD_DEFAULT"] -eq "1") { "--clipboard=yes" } else { "--clipboard=no" }
     $speakerFlag = if ($Audio -or ($Config.ContainsKey("XPRA_SPEAKER_DEFAULT") -and $Config["XPRA_SPEAKER_DEFAULT"] -eq "1")) { "--speaker=on" } else { "--speaker=off" }
     $desiredSig  = "${Ip}|${displayNum}|${clipFlag}|${speakerFlag}"
@@ -199,12 +222,20 @@ function Connect-XpraTransport {
         if ($existingPid -gt 0) {
             $activeSig = ""
             if (Test-Path -LiteralPath $XpraFlagsFile) {
-                $activeSig = [string](Get-Content -LiteralPath $XpraFlagsFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+                $activeSig = ([string](Get-Content -LiteralPath $XpraFlagsFile -ErrorAction SilentlyContinue | Select-Object -First 1)).Trim()
             }
-            if ($activeSig -eq $desiredSig) {
+            $activeParts = $activeSig.Split('|')
+            $sameTarget  = ($activeParts.Count -ge 4 -and $activeParts[0] -eq $Ip -and $activeParts[1] -eq $displayNum)
+            $noFlagsFile = [string]::IsNullOrWhiteSpace($activeSig)
+            $activeClip  = if ($sameTarget) { $activeParts[2] } else { "" }
+            $activeSpk   = if ($sameTarget) { $activeParts[3] } else { "" }
+            $needUpgrade = ($Clipboard -and $activeClip -ne "--clipboard=yes") -or ($Audio -and $activeSpk -ne "--speaker=on")
+            $canReuse    = ($activeSig -eq $desiredSig) -or (($sameTarget -or $noFlagsFile) -and (-not $AllowFlagDowngrade) -and (-not $needUpgrade))
+
+            if ($canReuse) {
                 $guestClients = Get-GuestXpraClientCount -Ip $Ip
                 if ($guestClients -ne 0) {
-                    Write-Ok "Xpra session is already active (PID $existingPid, $clipFlag, $speakerFlag); window will appear on your desktop automatically."
+                    Write-Ok "Xpra session is already active (PID $existingPid); window will appear on your desktop automatically."
                     return 0
                 }
                 Write-WarnMsg "Local Xpra client (PID $existingPid) is detached on guest :$displayNum (clients=0); re-attaching viewer..."
@@ -212,10 +243,13 @@ function Connect-XpraTransport {
                 Write-Info "Requested Xpra target/flags ($clipFlag, $speakerFlag) differ from active viewer (PID $existingPid); re-attaching viewer..."
             }
             Stop-XpraProcessTree -ProcessId $existingPid
+            Stop-AllSessionXpraClients -DisplayNum $displayNum
             Remove-Item -LiteralPath $XpraPidFile -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $XpraFlagsFile -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Milliseconds 500
+            Start-Sleep -Milliseconds 300
         }
+    } else {
+        Stop-AllSessionXpraClients -DisplayNum $displayNum
     }
 
     $xpraExe = Find-XpraClient -Config $Config
@@ -233,7 +267,12 @@ function Connect-XpraTransport {
         "--ssh=$sshCmd",
         "--title=@title@ $titleSuffix",
         "--encoding=$encoding",
-        "--opengl=no",
+        "--opengl=$openglMode",
+        "--desktop-scaling=off",
+        "--compress=1",
+        "--min-speed=80",
+        "--min-quality=55",
+        "--bandwidth-limit=0",
         $clipFlag,
         "--file-transfer=no",
         "--open-files=no",
@@ -247,8 +286,20 @@ function Connect-XpraTransport {
         "--tray=yes"
     )
 
-    $prevPyEnc = $env:PYTHONIOENCODING
-    $env:PYTHONIOENCODING = "utf-8:replace"
+    # Prevent Win32 Xpra do_init() from locking %LOCALAPPDATA%\Xpra\Xpra.log (Cyrillic path + PermissionError on re-launch)
+    $xpraLogDir = Join-Path $Paths.DataDir "xpra-logs"
+    Ensure-Directory $xpraLogDir
+    $xpraLogDirSafe = Get-ShortOrNormalPath -Path $xpraLogDir
+    $xpraLogName    = "xpra-{0}-{1}.log" -f $VmName, ([DateTime]::UtcNow.ToString("yyyyMMdd-HHmmss-fff"))
+
+    $prevPyEnc      = $env:PYTHONIOENCODING
+    $prevRedirOut   = $env:XPRA_REDIRECT_OUTPUT
+    $prevXpraLogDir = $env:XPRA_LOG_DIR
+    $prevXpraLogFn  = $env:XPRA_LOG_FILENAME
+    $env:PYTHONIOENCODING     = "utf-8:replace"
+    $env:XPRA_REDIRECT_OUTPUT = "0"
+    $env:XPRA_LOG_DIR         = $xpraLogDirSafe
+    $env:XPRA_LOG_FILENAME    = $xpraLogName
     try {
         if ($ForceForeground) {
             Write-Info "Attaching hardened Xpra 6.x window transport in foreground ($clipFlag, $speakerFlag, title badge '$titleSuffix')..."
@@ -292,7 +343,10 @@ function Connect-XpraTransport {
         Write-Ok "Background Xpra client running (PID $($proc.Id), tray icon active). You can launch more apps from this terminal."
         return 0
     } finally {
-        $env:PYTHONIOENCODING = $prevPyEnc
+        $env:PYTHONIOENCODING     = $prevPyEnc
+        $env:XPRA_REDIRECT_OUTPUT = $prevRedirOut
+        $env:XPRA_LOG_DIR         = $prevXpraLogDir
+        $env:XPRA_LOG_FILENAME    = $prevXpraLogFn
     }
 }
 
@@ -350,7 +404,7 @@ switch ($Action) {
         exit $rc
     }
     "attach" {
-        $rc = Connect-XpraTransport -Ip $ip -ForceForeground:$Foreground
+        $rc = Connect-XpraTransport -Ip $ip -ForceForeground:$Foreground -AllowFlagDowngrade
         exit $rc
     }
     "policy" {

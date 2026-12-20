@@ -61,8 +61,44 @@
         "Status": "locked"
       },
       "browser.cache.disk.enable": {
+        "Value": true,
+        "Status": "default"
+      },
+      "gfx.webrender.software": {
+        "Value": true,
+        "Status": "default"
+      },
+      "layers.acceleration.disabled": {
+        "Value": true,
+        "Status": "default"
+      },
+      "gfx.x11-egl.force-disabled": {
+        "Value": true,
+        "Status": "default"
+      },
+      "media.hardware-video-decoding.enabled": {
         "Value": false,
-        "Status": "locked"
+        "Status": "default"
+      },
+      "general.smoothScroll": {
+        "Value": false,
+        "Status": "default"
+      },
+      "toolkit.cosmeticAnimations.enabled": {
+        "Value": false,
+        "Status": "default"
+      },
+      "ui.prefersReducedMotion": {
+        "Value": 1,
+        "Status": "default"
+      },
+      "dom.ipc.processCount": {
+        "Value": 4,
+        "Status": "default"
+      },
+      "browser.sessionstore.interval": {
+        "Value": 60000,
+        "Status": "default"
       },
       "browser.startup.page": {
         "Value": 3,
