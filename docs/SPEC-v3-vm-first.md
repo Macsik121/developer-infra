@@ -1,8 +1,8 @@
 # `developer-infra` v3.0 — VM-First Target Specification
 
-- **Version:** 3.0 (Supersedes draft v0.1)
-- **Status:** Approved for Implementation (Stage 1 `lite` VM)
-- **ADR Reference:** [`docs/ADR-001-hyperv-vm-first.md`](./ADR-001-hyperv-vm-first.md)
+- **Version:** 3.0 (Stage 1 `lite` Spec — synced 2026-12-22)
+- **Status:** Implemented & `V3` Verified (Stage 1 `lite` VM; hardening tracked in `PROJECT-PASSPORT.md`)
+- **Project Passport & ADR References:** [`docs/PROJECT-PASSPORT.md`](./PROJECT-PASSPORT.md) · [`docs/ADR-001-hyperv-vm-first.md`](./ADR-001-hyperv-vm-first.md)
 - **Companion Repository:** `ubuntu-vpn` (cloned from GitHub at provisioning/setup time; never vendored inside `developer-infra`)
 
 ---
@@ -12,13 +12,13 @@
 `developer-infra` v3.0 provides a reproducible, hardware-isolated Linux environment running as a **headless Type-1 Hyper-V Generation 2 Ubuntu 24.04 Cloud VM** on Windows 11 Pro. Instead of booting a heavyweight desktop environment, the VM stays minimal (~250 MB idle RAM) and projects individual GUI applications (starting with **Waterfox**) onto the Windows 11 desktop over a hardened **Xpra 6.x + OpenSSH** tunnel, with all internet egress forced through **`ubuntu-vpn`** and local LAN access blocked by an independent firewall guard.
 
 ### Delivery Stages
-- **Stage 1 (`lite` VM — In Scope Now):**
+- **Stage 1 (`lite` VM — Implemented & Active):**
   1. Host Preflight & one-time `Hyper-V Administrators` enrollment.
   2. Reproducible Headless Ubuntu 24.04 Cloud VM (`vhdx` + `seed.iso` via `IMAPI2FS` + `COM1` serial console).
-  3. Hardened `Xpra 6.x` seamless window transport + guest `app-ctl` + SHA256-verified **Waterfox** with enterprise privacy policies.
-  4. Companion **`ubuntu-vpn`** clone/install + independent **`DEVINFRA_VM_LAN_GUARD`** + exit-node timezone sync + `diag-env`.
-- **Stage 2 (`full` VM — Deferred, `OOS-5`):**
-  - Native `docker-ce` inside VM kernel, `Node.js 22`, VS Code / `code-server`, isolated AI toolchain (`OmniRoute` + `Claude Code` under dedicated `ai` OS user), Telegram Desktop, optional Chromium. Begins only after Stage 1 passes `V3` acceptance on hardware.
+  3. Hardened `Xpra 6.x` seamless window transport + guest `app-ctl` + self-service GUI app installer (`devinfra-app-install.sh`) + SHA256-verified **Waterfox** with enterprise privacy policies.
+  4. Companion **`ubuntu-vpn`** clone/install + independent **`DEVINFRA_VM_LAN_GUARD`** (`mangle`) + exit-node timezone sync + `file-ctl.ps1` host↔VM transfer wizard + `diag-env.ps1`.
+- **Stage 2 (`full` VM — Superseded by `PROJECT-PASSPORT.md`, to be formalized in `ADR-002`):**
+  - Evolved from the early single-VM `ai`-user sketch into a Dual-VM **`vpn-gw` + `devinfra-dev`/`devinfra-surf`** topology with persistent **`data.vhdx` (`/workspace`)**, layered `L0–L3` core (`workstation-base` + `01-dev-base`), optional **`VS Code Remote-SSH` / `In-VM GUI`**, and external `L4–L5` plugin manifests. See [`docs/PROJECT-PASSPORT.md`](./PROJECT-PASSPORT.md).
 
 ---
 
@@ -82,12 +82,15 @@ developer-infra/
 ├── devvm.env.example                     # Non-secret 5-block VM config template (LF-only)
 ├── README.md                             # Step-by-step Stages 0-4 Windows 11 Pro runbook
 ├── run-env.ps1                           # VM lifecycle CLI (-Preflight, init, up, down, shell, console, snap, rollback, destroy)
-├── app-ctl.ps1                           # Seamless GUI launcher over Xpra 6.x + native OpenSSH
+├── app-ctl.ps1                           # Seamless GUI launcher over Xpra 6.x + native OpenSSH (+ fix-clipboard, install)
+├── file-ctl.ps1                          # Interactive host <-> VM file & folder transfer CLI (wizard/pull/push/ls, Zip-Slip safe)
 ├── vpn-ctl.ps1                           # Host proxy to guest ubuntu-vpn (vmadmin key) + auto TZ sync
-├── diag-env.ps1                          # Redacted host + guest diagnostics collector
+├── diag-env.ps1                          # Redacted host + guest diagnostics collector (Stage 1; doctor planned in Phase A)
 ├── docs/
-│   ├── ADR-001-hyperv-vm-first.md        # Architectural Decision Record (D1-D26)
-│   └── SPEC-v3-vm-first.md               # This specification
+│   ├── PROJECT-PASSPORT.md               # Project Passport v1.2 (objectives, prerequisites, threat model, Core vs Plugins)
+│   ├── ADR-001-hyperv-vm-first.md        # Architectural Decision Record (Stage 1 D1-D26)
+│   ├── SPEC-v3-vm-first.md               # This specification (Stage 1 lite)
+│   └── TROUBLESHOOTING-AND-CHANGELOG.md  # Verified incident log & root-cause fixes
 ├── vm/
 │   ├── host/                             # Windows 11 Pro Hyper-V host driver (thin, swappable)
 │   │   ├── lib-common.ps1                # Safe devvm.env parser, KVP IP lookup, Ed25519 keys, SSH & SHA256 helpers
@@ -99,7 +102,8 @@ developer-infra/
 │       │   └── meta-data.tmpl            # Instance ID & neutral hostname template
 │       ├── bin/
 │       │   ├── app-ctl                   # Guest app launcher (:100, --profile, list, stop, stop-all)
-│       │   ├── devinfra-lan-guard.sh     # Dynamic DEVINFRA_VM_LAN_GUARD iptables manager
+│       │   ├── devinfra-app-install.sh   # Self-service Linux GUI app installer inside VM
+│       │   ├── devinfra-lan-guard.sh     # Dynamic DEVINFRA_VM_LAN_GUARD iptables/ip6tables manager (mangle)
 │       │   ├── install-waterfox.sh       # Official SHA256-verified Waterfox installer (/opt/waterfox)
 │       │   └── sync-exit-tz.sh           # Exit-node IANA timezone sync via timedatectl
 │       ├── systemd/
@@ -149,17 +153,18 @@ Implemented by `/vm/guest/bin/devinfra-lan-guard.sh`, started on boot via `devin
 1. **Dedicated `mangle` Chains (`ST-2`):** Creates `DEVINFRA_VM_LAN_OUT` and `DEVINFRA_VM_LAN_IN` in the **`mangle` table** at **position 1** of `OUTPUT` and `INPUT`. Because `mangle` always runs strictly *before* `nat` and `filter` (and `ubuntu-vpn` never touches `mangle`), unauthorized RFC1918 traffic is dropped even when `ubuntu-vpn` re-inserts `DEVINFRA_OUT` at `filter OUTPUT 1` with `VPN_ALLOW_LAN=1` to keep SSH alive.
 2. **Dynamic Gateway Resolution:** Reads the live default gateway `$GW` on the primary Ethernet interface (`eth0` / `en*`, excluding `sing-tun`) from `ip -4 route` — never hardcodes a Hyper-V subnet.
 3. **Allowed Local Exceptions (Minimal Surface):**
-   - Loopback (`lo`) traffic.
+   - Loopback (`lo`) and active VPN tunnel (`sing-tun`) traffic.
    - `ESTABLISHED,RELATED` states for already-permitted flows.
-   - DHCP client/server (`UDP 67/68`) on the primary interface.
+   - DHCP client/server (`UDP 67/68`) on the primary uplink interface `$iface`.
    - **SSH (`TCP 22`) strictly to/from `$GW`** (Windows host Hyper-V virtual switch gateway only; no other host on the LAN or virtual subnet).
    - Packets carrying `ubuntu-vpn` tunnel bypass mark **`fwmark 0xff`** (so encrypted VPN underlay traffic can reach the Default Switch NAT gateway cleanly).
-4. **Blocked Ranges (Hard `DROP`):**
+   - **Bootstrap-Only DNS (`UDP/TCP 53` to `$GW`):** permitted **strictly** when `sing-tun` is inactive AND at least one of the following holds: (a) initial pre-VPN bootstrap before `/etc/devinfra-vpn/vpn.env` exists (allowing `cloud-init`, `apt`, `chrony`, and `git clone ubuntu-vpn`), (b) explicit `--bootstrap-dns` invocation during `vpn-ctl setup`/`direct`/`stop`, or (c) root-owned `direct` mode (`/run/devinfra-vpn/mode == direct`). In `strict` mode (including after reboot), `$GW:53` remains **100% blocked** (zero DNS leak).
+4. **Blocked Ranges (Hard `DROP` strictly on uplink `$iface`):**
    - `10.0.0.0/8`
    - `172.16.0.0/12`
    - `192.168.0.0/16`
    - `169.254.0.0/16` (link-local / cloud metadata)
-   - IPv6 link-local/ULA LAN exposure (aligned with `ubuntu-vpn` IPv6 leak protection; `ip6tables` drops non-loopback `fc00::/7` and `fe80::/10` except neighbor discovery if needed, or full non-loopback drop when VPN is active).
+   - IPv6 link-local/ULA LAN exposure on `$iface` (`ip6tables -t mangle` drops `fc00::/7` and `fe80::/10` on uplink).
 5. **Toggleable via Config:** Controlled by `VM_BLOCK_HOST_LAN=1` (default enabled).
 
 ### 5.3 Companion `ubuntu-vpn` Lifecycle
@@ -202,7 +207,8 @@ Implemented by `/vm/guest/bin/devinfra-lan-guard.sh`, started on boot via `devin
     --ssh="ssh -i <dev_key> -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
     ```
   - Visual host/VM separation badge on every window title: `--title="@title@ [VM]"`.
-  - Clipboard stays disabled unless the user explicitly passes `-Clipboard` for a single session (which still requires explicit session-level opt-in).
+  - Default `XPRA_OPENGL=noprobe` (with automatic `--opengl=no` retry on early crash) and pure-ASCII `XDG_CACHE_HOME` under `VM_DATA_DIR` to prevent Xpra 6.x `glprobe.py` / Fontconfig crashes on non-ASCII Windows user profiles.
+  - Clipboard stays **disabled by default (`--clipboard=no`)** unless the user explicitly passes `-Clipboard` for a session; when enabled, `app-ctl.ps1` pins `--clipboard-direction=both --local-clipboard=CLIPBOARD --remote-clipboard=CLIPBOARD` (ignoring X11 `PRIMARY` highlight spam), preserves active flags across `attach`, and provides `.\app-ctl.ps1 fix-clipboard` for fast Win32 clipboard recovery without closing VM apps.
 
 ### 7.2 Guest `app-ctl` Contract (`/usr/local/bin/app-ctl`)
 Runs under `dev` and manages isolated GUI processes on `DISPLAY=:100`:
@@ -237,9 +243,10 @@ Runs under `dev` and manages isolated GUI processes on `DISPLAY=:100`:
 | `.\run-env.ps1 rollback <name>` | Non-Admin | Restores checkpoint, boots VM, runs `chronyc makestep` and restarts `ubuntu-vpn`. |
 | `.\run-env.ps1 destroy` | Non-Admin | Stops and removes VM, checkpoints, and VHDX after explicit confirmation. |
 | `.\app-ctl.ps1 waterfox [-Profile <p>] [-Url <u>] [-Clipboard]` | Non-Admin | Launches Waterfox in VM (`dev`) and attaches hardened Windows Xpra 6.x client over OpenSSH. |
-| `.\app-ctl.ps1 list \| stop \| stop-all` | Non-Admin | Proxies lifecycle control to guest `app-ctl` over SSH (`dev`). |
+| `.\app-ctl.ps1 attach \| fix-clipboard \| install \| list \| stop \| stop-all` | Non-Admin | Re-attaches Xpra preserving flags, recovers Win32 clipboard lock, installs Linux GUI apps, or manages running guest GUI apps (`dev`). |
+| `.\file-ctl.ps1 [wizard \| pull \| push \| ls]` | Non-Admin | Interactive host ↔ VM single-file and recursive folder transfer over SSH with pure-ASCII staging, `ZIP_STORED` packaging, and Zip-Slip guards. |
 | `.\vpn-ctl.ps1 install \| setup \| status \| list \| select <id> \| strict \| direct \| stop \| start \| restart \| diag` | Non-Admin | Proxies VPN administration over SSH (`vmadmin`); auto-runs `sync-exit-tz.sh` after `select`. |
-| `.\diag-env.ps1` | Non-Admin | Collects host Hyper-V/Xpra/SSH state + redacted guest diagnostics (`LAN guard`, `ubuntu-vpn`, `zram`, `chrony`, `xpra@100`) into a local timestamped bundle without secrets. |
+| `.\diag-env.ps1` | Non-Admin | Collects host Hyper-V/Xpra/SSH state + redacted guest diagnostics (`LAN guard`, `ubuntu-vpn`, `zram`, `chrony`, `xpra@100`) into a local timestamped bundle without secrets (to be complemented by `doctor` in Stage 1 Phase A). |
 
 ### 8.2 `devvm.env` Non-Secret Schema
 Defined in `/devvm.env.example` across 5 blocks:
