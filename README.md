@@ -99,6 +99,7 @@ developer-infra/
 ├── devvm.env.example              # Несекретный шаблон конфигурации VM
 ├── run-env.ps1                    # Жизненный цикл VM (Preflight, init, up, down, shell, console, snap, rollback, destroy)
 ├── app-ctl.ps1                    # Бесшовные GUI-окна Xpra (waterfox, terminal, apps, run, list, stop)
+├── file-ctl.ps1                   # Интерактивный перенос файлов и папок Windows <-> VM (ASCII-стейджинг, без граблей scp)
 ├── vpn-ctl.ps1                    # Управление ubuntu-vpn и часовым поясом внутри VM (через vmadmin)
 ├── diag-env.ps1                   # Сборщик диагностики хоста и VM с авторедактированием секретов
 ├── vm/
@@ -273,18 +274,23 @@ sudo /usr/local/sbin/devinfra-app-install.sh remove telegram --purge
 
 ---
 
-### Обмен файлами между Windows и VM (`scp`) и буфер обмена
+### Обмен файлами и папками между Windows и VM (`file-ctl.ps1`) и буфер обмена
 
-Общих папок хоста по умолчанию нет (защита от утечки и шифровальщиков). Нужные файлы переносятся явно через `scp`:
+Общих папок хоста по умолчанию нет (защита от утечки и шифровальщиков). Для переноса файлов и целых папок используйте встроенный интерактивный скрипт **`.\file-ctl.ps1`** — он сам находит текущий IP VM и нужный SSH-ключ `dev` из `devvm.env`, корректно обрабатывает кириллицу в профиле Windows, скобки `(1)`, пробелы и быстро переносит папки одним потоком:
 
 ```powershell
-$ip = (Get-VMNetworkAdapter -VMName devinfra-lite).IPAddresses | Where-Object { $_ -match '^\d+\.' } | Select-Object -First 1
+# Интерактивный мастер (спросит: VM -> Хост или Хост -> VM, файл или папка, и пути):
+.\file-ctl.ps1
 
-# Скачать файл из VM на Windows (без обратного слэша перед закрывающей кавычкой!)
-scp -i C:\devinfra-vm\keys\devinfra-lite_dev_ed25519 "dev@${ip}:/home/dev/Downloads/file.zip" "$env:USERPROFILE\Downloads"
+# Посмотреть последние файлы в /home/dev/Downloads внутри VM:
+.\file-ctl.ps1 ls
+.\file-ctl.ps1 ls /home/dev
 
-# Отправить файл с Windows в VM
-scp -i C:\devinfra-vm\keys\devinfra-lite_dev_ed25519 "C:\path\to\file.deb" "dev@${ip}:/home/dev/Downloads"
+# Прямой запуск без вопросов (файл или папка с -Dir):
+.\file-ctl.ps1 pull /home/dev/Downloads/file.zip
+.\file-ctl.ps1 pull /home/dev/ubuntu-vpn "$env:USERPROFILE\Documents\IT\projects" -Dir
+.\file-ctl.ps1 push "$env:USERPROFILE\Downloads\app.deb" /home/dev/Downloads
+.\file-ctl.ps1 push "C:\path\to\my-folder" /home/dev -Dir
 ```
 
 **Разделяемый буфер обмена и вывод звука (опционально):** по умолчанию отключены с обеих сторон (микрофон всегда выключен). Настройки Xpra-сервера хранятся в root-owned файле **`/etc/devinfra/xpra.env`** (`0644 root:root`, чтобы `dev` не мог ослабить защиту). Управляйте ими безопасно через `.\app-ctl.ps1 policy`:

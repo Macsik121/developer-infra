@@ -40,6 +40,7 @@ HOST_PS_FILES = [
     "vm/host/lib-hyperv.ps1",
     "run-env.ps1",
     "app-ctl.ps1",
+    "file-ctl.ps1",
     "vpn-ctl.ps1",
     "diag-env.ps1",
 ]
@@ -152,6 +153,7 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertEqual(parsed["VM_RAM_MAX_MB"], "6144")
         self.assertEqual(parsed["VM_RAM_BUFFER_PCT"], "25")
         self.assertEqual(parsed["VM_ZRAM_SIZE_MB"], "2048")
+        self.assertEqual(parsed["XPRA_OPENGL"], "noprobe")
 
         for forbidden in ("VPN_SUB_URL", "VPN_SUBSCRIPTION_URL", "VLESS://", "TROJAN://", "CLASH_SECRET", "PRIVATE KEY"):
             self.assertNotIn(forbidden, text.upper())
@@ -288,7 +290,9 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("ssh -F $sshCfgSafe", app_ps1)
         self.assertIn("--ssh=$sshCmd", app_ps1)
         self.assertIn("--title=@title@ $titleSuffix", app_ps1)
-        self.assertIn("--opengl=$openglMode", app_ps1)
+        self.assertIn("--opengl=$GlMode", app_ps1)
+        self.assertIn('"noprobe"', app_ps1)
+        self.assertIn("XDG_CACHE_HOME", app_ps1)
         self.assertIn("--desktop-scaling=off", app_ps1)
         self.assertIn("--compress=1", app_ps1)
         self.assertIn("--min-speed=80", app_ps1)
@@ -409,6 +413,19 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("vless|vmess|trojan", diag)
         self.assertIn("REDACTED_PRIVATE_KEY", diag)
         self.assertIn("Console]::OutputEncoding", diag)
+
+        file_ctl = (REPO_ROOT / "file-ctl.ps1").read_text(encoding="utf-8")
+        self.assertIn("Invoke-PullFromVm", file_ctl)
+        self.assertIn("Invoke-PushToVm", file_ctl)
+        self.assertIn("New-AsciiStagingDir", file_ctl)
+        self.assertIn("Trim-HostTrailingSlash", file_ctl)
+        self.assertIn("Get-SshBaseArgs", file_ctl)
+        self.assertIn("ZIP_STORED", file_ctl)
+        self.assertIn("NoCompression", file_ctl)
+        self.assertIn("dev@${Ip}", file_ctl)
+        self.assertIn("aes128-gcm@openssh.com", file_ctl)
+        self.assertIn("sys.argv[2]", file_ctl)
+        self.assertNotIn('\\"ls\\"', file_ctl)
 
     def test_github_repo_hygiene_and_ci(self):
         gi = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")

@@ -212,7 +212,11 @@ function Connect-XpraTransport {
     $displayNum  = ($Config["XPRA_DISPLAY"] -replace '^:', '')
     $titleSuffix = $Config["XPRA_WINDOW_TITLE_SUFFIX"]
     $encoding    = if ([string]::IsNullOrWhiteSpace($Config["XPRA_ENCODING"])) { "auto" } else { $Config["XPRA_ENCODING"] }
-    $openglMode  = if ($Config.ContainsKey("XPRA_OPENGL") -and -not [string]::IsNullOrWhiteSpace($Config["XPRA_OPENGL"])) { $Config["XPRA_OPENGL"] } else { "probe" }
+    $openglMode  = if ($Config.ContainsKey("XPRA_OPENGL") -and -not [string]::IsNullOrWhiteSpace($Config["XPRA_OPENGL"])) { $Config["XPRA_OPENGL"].Trim().ToLowerInvariant() } else { "noprobe" }
+    # Xpra 6.5.x glprobe.py crashes on Cyrillic Windows profiles (Fontconfig CP1251 stderr -> Python 3.14 UTF-8 UnicodeDecodeError)
+    if ($openglMode -eq "probe" -and ($env:USERPROFILE -match '[^\x00-\x7F]')) {
+        $openglMode = "noprobe"
+    }
     $clipFlag    = if ($Clipboard -or $Config["XPRA_CLIPBOARD_DEFAULT"] -eq "1") { "--clipboard=yes" } else { "--clipboard=no" }
     $speakerFlag = if ($Audio -or ($Config.ContainsKey("XPRA_SPEAKER_DEFAULT") -and $Config["XPRA_SPEAKER_DEFAULT"] -eq "1")) { "--speaker=on" } else { "--speaker=off" }
     $desiredSig  = "${Ip}|${displayNum}|${clipFlag}|${speakerFlag}"
@@ -261,92 +265,135 @@ function Connect-XpraTransport {
     $sshCfgSafe = Ensure-DevSshConfig -Paths $Paths
     $sshCmd     = "ssh -F $sshCfgSafe"
 
-    $xpraArgs = @(
-        "attach",
-        "ssh://dev@${Ip}/${displayNum}",
-        "--ssh=$sshCmd",
-        "--title=@title@ $titleSuffix",
-        "--encoding=$encoding",
-        "--opengl=$openglMode",
-        "--desktop-scaling=off",
-        "--compress=1",
-        "--min-speed=80",
-        "--min-quality=55",
-        "--bandwidth-limit=0",
-        $clipFlag,
-        "--file-transfer=no",
-        "--open-files=no",
-        "--open-url=no",
-        "--printing=no",
-        "--webcam=no",
-        "--microphone=off",
-        $speakerFlag,
-        "--av-sync=no",
-        "--notifications=no",
-        "--tray=yes"
-    )
+    $buildXpraArgs = {
+        param([string]$GlMode)
+        return @(
+            "attach",
+            "ssh://dev@${Ip}/${displayNum}",
+            "--ssh=$sshCmd",
+            "--title=@title@ $titleSuffix",
+            "--encoding=$encoding",
+            "--opengl=$GlMode",
+            "--desktop-scaling=off",
+            "--compress=1",
+            "--min-speed=80",
+            "--min-quality=55",
+            "--bandwidth-limit=0",
+            $clipFlag,
+            "--file-transfer=no",
+            "--open-files=no",
+            "--open-url=no",
+            "--printing=no",
+            "--webcam=no",
+            "--microphone=off",
+            $speakerFlag,
+            "--av-sync=no",
+            "--notifications=no",
+            "--tray=yes"
+        )
+    }
 
-    # Prevent Win32 Xpra do_init() from locking %LOCALAPPDATA%\Xpra\Xpra.log (Cyrillic path + PermissionError on re-launch)
-    $xpraLogDir = Join-Path $Paths.DataDir "xpra-logs"
+    # Prevent Win32 Xpra do_init() from locking %LOCALAPPDATA%\Xpra\Xpra.log and Fontconfig from writing non-UTF8 Cyrillic errors
+    $xpraLogDir   = Join-Path $Paths.DataDir "xpra-logs"
+    $xpraCacheDir = Join-Path $Paths.DataDir "xpra-cache"
     Ensure-Directory $xpraLogDir
-    $xpraLogDirSafe = Get-ShortOrNormalPath -Path $xpraLogDir
-    $xpraLogName    = "xpra-{0}-{1}.log" -f $VmName, ([DateTime]::UtcNow.ToString("yyyyMMdd-HHmmss-fff"))
+    Ensure-Directory (Join-Path $xpraCacheDir "fontconfig")
+    $xpraLogDirSafe   = Get-ShortOrNormalPath -Path $xpraLogDir
+    $xpraCacheDirSafe = Get-ShortOrNormalPath -Path $xpraCacheDir
+    $xpraLogName      = "xpra-{0}-{1}.log" -f $VmName, ([DateTime]::UtcNow.ToString("yyyyMMdd-HHmmss-fff"))
 
     $prevPyEnc      = $env:PYTHONIOENCODING
     $prevRedirOut   = $env:XPRA_REDIRECT_OUTPUT
     $prevXpraLogDir = $env:XPRA_LOG_DIR
     $prevXpraLogFn  = $env:XPRA_LOG_FILENAME
+    $prevXdgCache   = $env:XDG_CACHE_HOME
     $env:PYTHONIOENCODING     = "utf-8:replace"
     $env:XPRA_REDIRECT_OUTPUT = "0"
     $env:XPRA_LOG_DIR         = $xpraLogDirSafe
     $env:XPRA_LOG_FILENAME    = $xpraLogName
+    $env:XDG_CACHE_HOME       = $xpraCacheDirSafe
     try {
+        $xpraArgs = & $buildXpraArgs $openglMode
         if ($ForceForeground) {
-            Write-Info "Attaching hardened Xpra 6.x window transport in foreground ($clipFlag, $speakerFlag, title badge '$titleSuffix')..."
+            Write-Info "Attaching hardened Xpra 6.x window transport in foreground ($clipFlag, $speakerFlag, opengl=$openglMode, title badge '$titleSuffix')..."
             & $xpraExe @xpraArgs
             return [int]$LASTEXITCODE
         }
 
-        Write-Info "Starting background hardened Xpra 6.x session ($clipFlag, $speakerFlag, title badge '$titleSuffix')..."
-        Ensure-Directory $Paths.DataDir
-        $argStr = Format-WinArgString -ArgList $xpraArgs
-        $outLog = $XpraOutLog
-        $errLog = $XpraErrLog
-        try {
-            $proc = Start-Process -FilePath $xpraExe `
-                -ArgumentList $argStr `
-                -WindowStyle Hidden `
-                -RedirectStandardOutput $outLog `
-                -RedirectStandardError $errLog `
-                -PassThru
-        } catch {
-            # Fallback to timestamped log files if a lingering handle still locks the default log
-            $stamp  = [DateTime]::UtcNow.ToString("HHmmss")
-            $outLog = Join-Path $Paths.DataDir ("xpra-{0}-{1}.out.log" -f $VmName, $stamp)
-            $errLog = Join-Path $Paths.DataDir ("xpra-{0}-{1}.err.log" -f $VmName, $stamp)
-            $proc = Start-Process -FilePath $xpraExe `
-                -ArgumentList $argStr `
-                -WindowStyle Hidden `
-                -RedirectStandardOutput $outLog `
-                -RedirectStandardError $errLog `
-                -PassThru
+        $modesToTry = @($openglMode)
+        if ($openglMode -ne "no") {
+            $modesToTry += "no"
         }
-        Set-Content -LiteralPath $XpraPidFile -Value ([string]$proc.Id) -Encoding ASCII
-        Set-Content -LiteralPath $XpraFlagsFile -Value $desiredSig -Encoding ASCII
-        Start-Sleep -Milliseconds 1200
-        if ($proc.HasExited) {
+
+        Ensure-Directory $Paths.DataDir
+        $lastExit = 1
+        $lastErrLog = $XpraErrLog
+
+        foreach ($tryGl in $modesToTry) {
+            if ($tryGl -ne $openglMode) {
+                Write-WarnMsg "Background Xpra client exited early with --opengl=$openglMode; retrying safely with --opengl=no..."
+                $env:XPRA_LOG_FILENAME = "xpra-{0}-{1}-nogl.log" -f $VmName, ([DateTime]::UtcNow.ToString("yyyyMMdd-HHmmss-fff"))
+            } else {
+                Write-Info "Starting background hardened Xpra 6.x session ($clipFlag, $speakerFlag, opengl=$tryGl, title badge '$titleSuffix')..."
+            }
+
+            $argStr = Format-WinArgString -ArgList (& $buildXpraArgs $tryGl)
+            $outLog = $XpraOutLog
+            $errLog = $XpraErrLog
+            try {
+                $proc = Start-Process -FilePath $xpraExe `
+                    -ArgumentList $argStr `
+                    -WindowStyle Hidden `
+                    -RedirectStandardOutput $outLog `
+                    -RedirectStandardError $errLog `
+                    -PassThru
+            } catch {
+                $stamp  = [DateTime]::UtcNow.ToString("HHmmss")
+                $outLog = Join-Path $Paths.DataDir ("xpra-{0}-{1}.out.log" -f $VmName, $stamp)
+                $errLog = Join-Path $Paths.DataDir ("xpra-{0}-{1}.err.log" -f $VmName, $stamp)
+                $proc = Start-Process -FilePath $xpraExe `
+                    -ArgumentList $argStr `
+                    -WindowStyle Hidden `
+                    -RedirectStandardOutput $outLog `
+                    -RedirectStandardError $errLog `
+                    -PassThru
+            }
+            $lastErrLog = $errLog
+            Set-Content -LiteralPath $XpraPidFile -Value ([string]$proc.Id) -Encoding ASCII
+            Set-Content -LiteralPath $XpraFlagsFile -Value $desiredSig -Encoding ASCII
+
+            # Wait up to 3.5s (Xpra 6.5 startup/gl init takes ~2-3s) so early crashes are caught immediately
+            $exitedEarly = $false
+            for ($tick = 0; $tick -lt 14; $tick++) {
+                Start-Sleep -Milliseconds 250
+                if ($proc.HasExited) {
+                    $exitedEarly = $true
+                    break
+                }
+            }
+
+            if (-not $exitedEarly) {
+                Write-Ok "Background Xpra client running (PID $($proc.Id), opengl=$tryGl, tray icon active). You can launch more apps from this terminal."
+                return 0
+            }
+
+            $lastExit = [int]$proc.ExitCode
             Remove-Item -LiteralPath $XpraPidFile -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $XpraFlagsFile -Force -ErrorAction SilentlyContinue
-            Write-WarnMsg "Background Xpra client exited immediately (exit=$($proc.ExitCode)). Check $errLog or retry with -Foreground."
-            return [int]$proc.ExitCode
         }
-        Write-Ok "Background Xpra client running (PID $($proc.Id), tray icon active). You can launch more apps from this terminal."
-        return 0
+
+        Write-WarnMsg "Background Xpra client exited immediately (exit=$lastExit). Recent stderr ($lastErrLog):"
+        if (Test-Path -LiteralPath $lastErrLog) {
+            Get-Content -LiteralPath $lastErrLog -Tail 15 -ErrorAction SilentlyContinue | Out-Host
+        }
+        Write-WarnMsg "Retry with '.\app-ctl.ps1 attach -Foreground' for interactive diagnostics."
+        return $lastExit
     } finally {
         $env:PYTHONIOENCODING     = $prevPyEnc
         $env:XPRA_REDIRECT_OUTPUT = $prevRedirOut
         $env:XPRA_LOG_DIR         = $prevXpraLogDir
         $env:XPRA_LOG_FILENAME    = $prevXpraLogFn
+        $env:XDG_CACHE_HOME       = $prevXdgCache
     }
 }
 

@@ -57,7 +57,7 @@
 
 - **Симптом:** GitHub Actions запускает `94 tests` (включая `test_host_vpn.py`, `test_security_hardening.py`) и падает с `15 failures`.
 - **Причина:** в GitHub-репозитории поверх старой Docker-версии v2.x остались `.github/workflows/release-images.yml` (запускавший `unittest discover -s tests`) и старые v2.x файлы тестов/Docker.
-- **Решение:** оставить в репозитории только чистый набор v3.0 (29 файлов) и единственный workflow `.github/workflows/ci.yml` (`tests/test_vm_infra.py`), убедившись в правах `100755` на 6 Linux-скриптах (`git update-index --chmod=+x ...` при коммите с Windows NTFS).
+- **Решение:** оставить в репозитории только чистый набор v3.0 (30 файлов) и единственный workflow `.github/workflows/ci.yml` (`tests/test_vm_infra.py`), убедившись в правах `100755` на 6 Linux-скриптах (`git update-index --chmod=+x ...` при коммите с Windows NTFS).
 
 ---
 
@@ -167,30 +167,25 @@
 
 ---
 
-## Инцидент #09 — Ошибки при копировании файлов `scp` и права `dev` vs `vmadmin`
+## Инцидент #09 — Ошибки при копировании файлов `scp` (неверный путь к ключу, кириллица, `(1)`, `$ip:`)
 
-- **Типовые ошибки и правила:**
-  1. Используйте **`scp`**, а не `ssh`; все опции (`-r`, `-i`, `-P`, `-o`) ставятся **до** путей.
-  2. Передавайте **приватный** ключ (без `.pub`).
-  3. В Windows PowerShell **нельзя** ставить `\` прямо перед закрывающей кавычкой (`"C:\path\dir"`, а не `"C:\path\dir\"`).
-  4. Файлы, скачанные браузером, лежат в `/home/dev/Downloads` (права `0750 dev:users`):
-     - искать из `vmadmin` нужно через `sudo ls -laht /home/dev/Downloads`;
-     - копировать через `scp` нужно **под пользователем `dev`** и ключом `devinfra-lite_dev_ed25519`.
-- **Универсальный шаблон `scp` (выполнять на хосте Windows PowerShell):**
+- **Симптом:** ручной `scp` на Windows падает с `Permission denied (publickey)` (если в команде указан `C:\devinfra-vm\keys\...`, а реальные ключи лежат в `%USERPROFILE%\.devinfra-vm\keys\`), `InvalidVariableReferenceWithDrive` (`"dev@$ip:/..."` вместо `${ip}`), ошибкой кириллического пути `C:\Users\максим\...` или падением на скобках `(1)` в имени файла.
+- **Исправлено в коде (`.\file-ctl.ps1`):**
+  - Добавлен интерактивный и CLI-скрипт **`file-ctl.ps1`**, полностью закрывающий ручной `scp`:
+    1. Автоматически берёт актуальный `IP`, `DevKeyPath` и `KnownHostsPath` из `devvm.env` (`Get-ShortOrNormalPath`).
+    2. Проводит передачу через чистый ASCII-стейджинг (`C:\Users\Public\devinfra-xfer-*` ↔ `/tmp/devinfra-xfer-*`), поэтому кириллица, пробелы и `(1)` никогда не ломают OpenSSH `scp.exe`.
+    3. Для папок автоматически собирает несжатый ZIP (`ZIP_STORED` / `CompressionLevel::NoCompression`) с защитой от Zip-Slip, быстро передаёт одним потоком по `aes128-gcm` и чисто удаляет временные файлы с обеих сторон.
+    4. Работает строго от непривилегированного `dev` (видит `/home/dev/Downloads` и `/home/dev/...`).
+- **Использование (PowerShell на хосте Windows):**
   ```powershell
-  # Автоподбор IP и ключа из devvm.env:
-  . .\vm\host\lib-common.ps1
-  $cfg    = Get-DevVmConfig -RepoRoot (Get-Location).Path
-  $p      = Get-DevVmPaths -Config $cfg
-  $ip     = Get-DevVmIp -VmName $cfg["VM_NAME"] -TimeoutSec 15
-  $sshCfg = Ensure-DevSshConfig -Paths $p
+  # Интерактивный мастер (спросит направление, файл/папку и пути):
+  .\file-ctl.ps1
 
-  # VM -> Хост (файл / папка с -r):
-  scp -F $sshCfg "dev@${ip}:/home/dev/Downloads/file.docx" "$env:USERPROFILE\Downloads"
-  scp -r -F $sshCfg "dev@${ip}:/home/dev/Downloads/folder" "$env:USERPROFILE\Downloads"
-
-  # Хост -> VM:
-  scp -F $sshCfg "$env:USERPROFILE\Downloads\file.deb" "dev@${ip}:/home/dev/Downloads"
+  # Прямые команды (без вопросов):
+  .\file-ctl.ps1 ls
+  .\file-ctl.ps1 pull /home/dev/Downloads/file.zip
+  .\file-ctl.ps1 pull /home/dev/ubuntu-vpn "$env:USERPROFILE\Documents\IT\projects" -Dir
+  .\file-ctl.ps1 push "$env:USERPROFILE\Downloads\file.deb" /home/dev/Downloads
   ```
 
 ---
@@ -265,7 +260,7 @@
   5. **Активный аудио-пайплайн (`--speaker=on`):** PulseAudio + GStreamer постоянно потребляют CPU в VM, даже если звук не нужен.
 - **Исправлено в коде:**
   - `vm/guest/systemd/xpra@.service`: `--video-encoders=none --csc-modules=none --min-speed=80 --bandwidth-limit=0` (убирает тяжёлый софтверный x264/vpx на VM; работает быстрый `scroll` + `rgb/lz4` + SIMD `jpeg`/`webp`).
-  - `app-ctl.ps1` + `devvm.env.example`: `XPRA_OPENGL=probe` (аппаратный GPU Windows с автооткатом), `--desktop-scaling=off`, `--compress=1` (`lz4`), `--min-speed=80`, `--min-quality=55`, `--bandwidth-limit=0`.
+  - `app-ctl.ps1` + `devvm.env.example`: `XPRA_OPENGL=noprobe` (аппаратный GPU Windows без вызова `glprobe.py` и с автооткатом на `--opengl=no`), `--desktop-scaling=off`, `--compress=1` (`lz4`), `--min-speed=80`, `--min-quality=55`, `--bandwidth-limit=0`.
   - `vm/host/lib-common.ps1`: `Ciphers aes128-gcm@openssh.com,aes256-gcm@openssh.com,...` и `Compression no` в SSH-конфиге.
   - `vm/guest/waterfox/policies.balanced.json`: нативный SIMD `gfx.webrender.software=true`, `layers.acceleration.disabled=true`, `general.smoothScroll=false`, `toolkit.cosmeticAnimations.enabled=false`, `ui.prefersReducedMotion=1`, `browser.cache.disk.enable=true`, `dom.ipc.processCount=4`, `browser.sessionstore.interval=60000`.
   - `user-data.tmpl` + `run-env.ps1 sync-guest`: `/etc/sysctl.d/90-devinfra-perf.conf` (`vm.swappiness=15`, `vm.vfs_cache_pressure=50`) и отключение фоновых `apt-daily.timer`, `apt-daily-upgrade.timer`, `motd-news.timer`, `snapd`.
@@ -275,6 +270,17 @@
   free -h; ps -eo pid,pcpu,pmem,comm --sort=-pcpu | head -n 12
   ```
   *(Если звук сейчас не нужен — отключите серверный PulseAudio командой `.\app-ctl.ps1 policy audio-off` + перезапуск VM; если OpenGL на конкретном драйвере Windows даёт артефакты — добавьте `XPRA_OPENGL=no` в `devvm.env`.)*
+
+---
+
+## Инцидент #14 — Окна Xpra не открываются (`glprobe.py: AttributeError: 'NoneType' object has no attribute 'splitlines'`)
+
+- **Симптом:** `.\app-ctl.ps1 status` показывает живые процессы в VM (`waterfox`, `agy-tools`), но `attached_clients=0`, и ни одно окно на Windows не появляется. В `xpra-devinfra-lite.err.log`:
+  `Fontconfig error: No writable cache directories` → `UnicodeDecodeError: 'utf-8' codec can't decode byte 0xb0` → `xpra/scripts/glprobe.py:72, in run_opengl_probe: AttributeError: 'NoneType' object has no attribute 'splitlines'`.
+- **Причина:** при `--opengl=probe` Xpra 6.5.x запускает дочерний процесс `glprobe.py` с декодированием stderr как UTF-8. На Windows с кириллическим именем профиля (`C:\Users\максим`) библиотека Fontconfig выводит путь кэша в CP1251 (`0xb0`), поток чтения Python 3.14 падает с `UnicodeDecodeError`, `out` остаётся `None`, и Xpra завершается через ~3.2с до подключения к VM.
+- **Исправлено в коде:**
+  - `devvm.env.example` + `app-ctl.ps1`: дефолт изменён на **`XPRA_OPENGL=noprobe`** (включает GPU OpenGL без дочернего `glprobe.py`); если в старом `devvm.env` осталось `probe` на не-ASCII профиле — автоматически переключается на `noprobe`.
+  - `app-ctl.ps1`: выставляется ASCII-каталог **`XDG_CACHE_HOME=<DataDir>\xpra-cache`** (через 8.3 `Get-ShortOrNormalPath`) для Fontconfig, время проверки раннего падения увеличено до 3.5с, и при раннем выходе Xpra с GPU автоматически выполняется повторный запуск с **`--opengl=no`** + вывод хвоста `err.log` в консоль.
 
 ---
 
