@@ -81,16 +81,18 @@ flowchart TB
 developer-infra/
 ├── devvm.env.example                     # Non-secret 5-block VM config template (LF-only)
 ├── README.md                             # Step-by-step Stages 0-4 Windows 11 Pro runbook
-├── run-env.ps1                           # VM lifecycle CLI (-Preflight, init, up, down, shell, console, snap, rollback, destroy)
+├── run-env.ps1                           # VM lifecycle CLI (-Preflight, init, up, down, status, doctor, shell, console, snap, rollback, sync-guest, destroy)
 ├── app-ctl.ps1                           # Seamless GUI launcher over Xpra 6.x + native OpenSSH (+ fix-clipboard, install)
 ├── file-ctl.ps1                          # Interactive host <-> VM file & folder transfer CLI (wizard/pull/push/ls, Zip-Slip safe)
 ├── vpn-ctl.ps1                           # Host proxy to guest ubuntu-vpn (vmadmin key) + auto TZ sync
-├── diag-env.ps1                          # Redacted host + guest diagnostics collector (Stage 1; doctor planned in Phase A)
+├── diag-env.ps1                          # Redacted host + guest diagnostics collector (complemented by .\run-env.ps1 doctor)
 ├── docs/
 │   ├── PROJECT-PASSPORT.md               # Project Passport v1.2 (objectives, prerequisites, threat model, Core vs Plugins)
 │   ├── ADR-001-hyperv-vm-first.md        # Architectural Decision Record (Stage 1 D1-D26)
 │   ├── SPEC-v3-vm-first.md               # This specification (Stage 1 lite)
-│   └── TROUBLESHOOTING-AND-CHANGELOG.md  # Verified incident log & root-cause fixes
+│   ├── TROUBLESHOOTING-AND-CHANGELOG.md  # Verified incident log & root-cause fixes
+│   ├── NESTED-VIRTUALIZATION-KVM.md      # Hyper-V -> KVM nested virtualization constraints & roadmap
+│   └── ANDROID-STUDIO-GUIDE.md           # Android Studio (.tar.gz) & AVD/KVM setup guide
 ├── vm/
 │   ├── host/                             # Windows 11 Pro Hyper-V host driver (thin, swappable)
 │   │   ├── lib-common.ps1                # Safe devvm.env parser, KVP IP lookup, Ed25519 keys, SSH & SHA256 helpers
@@ -102,10 +104,13 @@ developer-infra/
 │       │   └── meta-data.tmpl            # Instance ID & neutral hostname template
 │       ├── bin/
 │       │   ├── app-ctl                   # Guest app launcher (:100, --profile, list, stop, stop-all)
+│       │   ├── devinfra-open-url         # Default browser URL guard (zero-sudo VPN check + Zenity confirmation -> Waterfox)
 │       │   ├── devinfra-app-install.sh   # Self-service Linux GUI app installer inside VM
 │       │   ├── devinfra-lan-guard.sh     # Dynamic DEVINFRA_VM_LAN_GUARD iptables/ip6tables manager (mangle)
 │       │   ├── install-waterfox.sh       # Official SHA256-verified Waterfox installer (/opt/waterfox)
 │       │   └── sync-exit-tz.sh           # Exit-node IANA timezone sync via timedatectl
+│       ├── desktop/
+│       │   └── devinfra-waterfox-guard.desktop # XDG default http/https/html desktop handler
 │       ├── systemd/
 │       │   ├── devinfra-lan-guard.service
 │       │   ├── 90-devinfra-lan-guard     # networkd-dispatcher hook on DHCP/routable transitions
@@ -225,6 +230,7 @@ Runs under `dev` and manages isolated GUI processes on `DISPLAY=:100`:
   1. **`balanced` (default):** Telemetry disabled, Pocket/sponsored content disabled, **DoH disabled (`DNSOverHTTPS.Enabled: false`)** so all DNS resolves strictly through `ubuntu-vpn` TUN, **WebRTC IP leak disabled** (`media.peerconnection.ice.default_address_only=true`, `media.peerconnection.ice.no_host=true`, `media.peerconnection.ice.proxy_only_if_behind_proxy=true`), HTTPS-Only mode enabled, strict Enhanced Tracking Protection, third-party cookies partitioned, disk cache minimized. High day-to-day site compatibility.
   2. **`strict-rfp`:** Everything in `balanced` plus `privacy.resistFingerprinting=true`, `webgl.disabled=true`, `geo.enabled=false`, and strict referrer trimming (trade-off: some sites may display UTC timezone or break canvas/WebGL UIs).
 - Named profiles (`--profile work`, `--profile research`, `--profile clean`) are stored separately under `/home/dev/.waterfox-profiles/<profile>` so cookies, localStorage, and extensions never bleed across contexts.
+- **Default Browser VPN-Guard (`devinfra-open-url`):** Registered as the guest default handler for `http`/`https`/`html` (`xdg-open`, `mimeapps.list`, `x-www-browser`, `$BROWSER`). Before delegating any external link from an IDE/app to `app-ctl launch waterfox`, it runs a zero-sudo guest VPN quick-check and displays a Zenity confirmation dialog (`--no-markup`, `--default-cancel` when VPN is inactive/direct) with exact host/workstation `vpn-ctl status` verification commands.
 
 ---
 
@@ -236,17 +242,19 @@ Runs under `dev` and manages isolated GUI processes on `DISPLAY=:100`:
 | :--- | :--- | :--- |
 | `.\run-env.ps1 -Preflight` | Admin (once) | Verifies Hyper-V, VT-x, OpenSSH, Xpra 6.x, WSL2/qemu-img; adds current user to `Hyper-V Administrators`. |
 | `.\run-env.ps1 init` | Non-Admin | Generates `dev` & `vmadmin` Ed25519 keys, fetches + verifies Ubuntu 24.04 Cloud Image, converts to dynamic VHDX, builds `seed.iso` (`IMAPI2FS`), creates Gen2 VM, boots & waits for `cloud-init` completion, takes `clean-base` offline checkpoint. |
-| `.\run-env.ps1 up` / `down` | Non-Admin | Starts VM and waits for KVP IP + SSH readiness / gracefully shuts down VM. |
-| `.\run-env.ps1 shell` | Non-Admin | Opens interactive SSH terminal as unprivileged `dev`. |
+| `.\run-env.ps1 up` / `down` / `status` | Non-Admin | Starts VM and waits for KVP IP + SSH readiness / gracefully shuts down VM / prints VM state & checkpoints. |
+| `.\run-env.ps1 doctor` | Non-Admin | Runs fast host + guest `PASS`/`WARN`/`FAIL` health checks (`Hyper-V`, keys, stale Xpra viewer, `dev` SSH & zero-sudo boundary, `LAN guard`, `Xpra`, default browser VPN-guard, `chrony`, disk, `ubuntu-vpn`, guest scripts) with actionable fix hints. |
+| `.\run-env.ps1 shell` | Non-Admin | Opens interactive SSH terminal as unprivileged `dev` (or `vmadmin` with `-Admin`). |
 | `.\run-env.ps1 console` | Non-Admin | Attaches to Hyper-V `COM1` named pipe serial console for low-level boot/recovery debugging. |
 | `.\run-env.ps1 snap [name]` | Non-Admin | Creates a clean offline checkpoint (default `manual-<timestamp>`; `--live` optional). |
 | `.\run-env.ps1 rollback <name>` | Non-Admin | Restores checkpoint, boots VM, runs `chronyc makestep` and restarts `ubuntu-vpn`. |
+| `.\run-env.ps1 sync-guest` | Non-Admin | Pushes updated `vm/guest` scripts, Waterfox VPN-guard default browser config, and systemd units into an existing VM without rebuild. |
 | `.\run-env.ps1 destroy` | Non-Admin | Stops and removes VM, checkpoints, and VHDX after explicit confirmation. |
 | `.\app-ctl.ps1 waterfox [-Profile <p>] [-Url <u>] [-Clipboard]` | Non-Admin | Launches Waterfox in VM (`dev`) and attaches hardened Windows Xpra 6.x client over OpenSSH. |
 | `.\app-ctl.ps1 attach \| fix-clipboard \| install \| list \| stop \| stop-all` | Non-Admin | Re-attaches Xpra preserving flags, recovers Win32 clipboard lock, installs Linux GUI apps, or manages running guest GUI apps (`dev`). |
 | `.\file-ctl.ps1 [wizard \| pull \| push \| ls]` | Non-Admin | Interactive host ↔ VM single-file and recursive folder transfer over SSH with pure-ASCII staging, `ZIP_STORED` packaging, and Zip-Slip guards. |
 | `.\vpn-ctl.ps1 install \| setup \| status \| list \| select <id> \| strict \| direct \| stop \| start \| restart \| diag` | Non-Admin | Proxies VPN administration over SSH (`vmadmin`); auto-runs `sync-exit-tz.sh` after `select`. |
-| `.\diag-env.ps1` | Non-Admin | Collects host Hyper-V/Xpra/SSH state + redacted guest diagnostics (`LAN guard`, `ubuntu-vpn`, `zram`, `chrony`, `xpra@100`) into a local timestamped bundle without secrets (to be complemented by `doctor` in Stage 1 Phase A). |
+| `.\diag-env.ps1` | Non-Admin | Collects host Hyper-V/Xpra/SSH state + redacted guest diagnostics (`LAN guard`, `ubuntu-vpn`, `zram`, `chrony`, `xpra@100`) into a local timestamped bundle without secrets. |
 
 ### 8.2 `devvm.env` Non-Secret Schema
 Defined in `/devvm.env.example` across 5 blocks:

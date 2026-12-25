@@ -15,7 +15,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("", "waterfox", "terminal", "run", "restart", "logs", "apps", "list", "attach", "detach", "policy", "stop", "stop-all", "status", "help")]
+    [ValidateSet("", "waterfox", "terminal", "run", "restart", "logs", "apps", "list", "attach", "detach", "fix-clipboard", "policy", "stop", "stop-all", "status", "help")]
     [string]$Action = "",
 
     [Parameter(Position = 1)]
@@ -51,6 +51,7 @@ Usage:
   .\app-ctl.ps1 list                Show currently running GUI apps in VM
   .\app-ctl.ps1 attach [-Clipboard] [-Audio] [-Foreground]  Re-attach Xpra to running VM windows
   .\app-ctl.ps1 detach              Close local Windows Xpra viewer (keeps apps running in VM)
+  .\app-ctl.ps1 fix-clipboard       Reset stuck Win32/Xpra clipboard sync without closing VM apps
   .\app-ctl.ps1 policy <show|clipboard-on|clipboard-off|audio-on|audio-off>
                                     Safely manage root-owned /etc/devinfra/xpra.env (via vmadmin)
   .\app-ctl.ps1 stop <app> [-Profile <name>]
@@ -178,14 +179,7 @@ function Get-GuestXpraClientCount {
 
 function Format-WinArgString {
     param([Parameter(Mandatory)][string[]]$ArgList)
-    $parts = foreach ($a in $ArgList) {
-        if ($a -match '[\s"]') {
-            '"' + ($a -replace '"', '\"') + '"'
-        } else {
-            $a
-        }
-    }
-    return ($parts -join ' ')
+    return (ConvertTo-Win32ArgString -ArgList $ArgList)
 }
 
 function Stop-AllSessionXpraClients {
@@ -206,7 +200,9 @@ function Connect-XpraTransport {
     param(
         [Parameter(Mandatory)][string]$Ip,
         [switch]$ForceForeground,
-        [switch]$AllowFlagDowngrade
+        [switch]$AllowFlagDowngrade,
+        [switch]$ForceReconnect,
+        [switch]$ForceClipboard
     )
 
     $displayNum  = ($Config["XPRA_DISPLAY"] -replace '^:', '')
@@ -217,12 +213,37 @@ function Connect-XpraTransport {
     if ($openglMode -eq "probe" -and ($env:USERPROFILE -match '[^\x00-\x7F]')) {
         $openglMode = "noprobe"
     }
-    $clipFlag    = if ($Clipboard -or $Config["XPRA_CLIPBOARD_DEFAULT"] -eq "1") { "--clipboard=yes" } else { "--clipboard=no" }
-    $speakerFlag = if ($Audio -or ($Config.ContainsKey("XPRA_SPEAKER_DEFAULT") -and $Config["XPRA_SPEAKER_DEFAULT"] -eq "1")) { "--speaker=on" } else { "--speaker=off" }
+
+    $prevClipOn = $false
+    $prevSpkOn  = $false
+    if (Test-Path -LiteralPath $XpraFlagsFile) {
+        $prevSigRaw = ([string](Get-Content -LiteralPath $XpraFlagsFile -ErrorAction SilentlyContinue | Select-Object -First 1)).Trim()
+        $prevParts  = $prevSigRaw.Split('|')
+        if ($prevParts.Count -ge 4 -and $prevParts[0] -eq $Ip -and $prevParts[1] -eq $displayNum) {
+            if ($prevParts[2] -eq "--clipboard=yes") { $prevClipOn = $true }
+            if ($prevParts[3] -eq "--speaker=on")    { $prevSpkOn  = $true }
+        }
+    }
+
+    $useClip     = $ForceClipboard -or $Clipboard -or ($Config["XPRA_CLIPBOARD_DEFAULT"] -eq "1") -or ((-not $AllowFlagDowngrade) -and $prevClipOn)
+    $useSpk      = $Audio -or ($Config.ContainsKey("XPRA_SPEAKER_DEFAULT") -and $Config["XPRA_SPEAKER_DEFAULT"] -eq "1") -or ((-not $AllowFlagDowngrade) -and $prevSpkOn)
+    $clipFlag    = if ($useClip) { "--clipboard=yes" } else { "--clipboard=no" }
+    $speakerFlag = if ($useSpk)  { "--speaker=on" } else { "--speaker=off" }
     $desiredSig  = "${Ip}|${displayNum}|${clipFlag}|${speakerFlag}"
 
     if (-not $ForceForeground) {
         $existingPid = Get-RunningXpraClientPid -Ip $Ip -DisplayNum $displayNum
+        if ($existingPid -gt 0) {
+            if ($ForceReconnect) {
+                Write-Info "Re-attaching Xpra viewer (PID $existingPid) with $clipFlag, $speakerFlag..."
+                Stop-XpraProcessTree -ProcessId $existingPid
+                Stop-AllSessionXpraClients -DisplayNum $displayNum
+                Remove-Item -LiteralPath $XpraPidFile -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $XpraFlagsFile -Force -ErrorAction SilentlyContinue
+                Start-Sleep -Milliseconds 300
+                $existingPid = 0
+            }
+        }
         if ($existingPid -gt 0) {
             $activeSig = ""
             if (Test-Path -LiteralPath $XpraFlagsFile) {
@@ -267,7 +288,7 @@ function Connect-XpraTransport {
 
     $buildXpraArgs = {
         param([string]$GlMode)
-        return @(
+        $argsList = @(
             "attach",
             "ssh://dev@${Ip}/${displayNum}",
             "--ssh=$sshCmd",
@@ -279,7 +300,17 @@ function Connect-XpraTransport {
             "--min-speed=80",
             "--min-quality=55",
             "--bandwidth-limit=0",
-            $clipFlag,
+            $clipFlag
+        )
+        if ($clipFlag -eq "--clipboard=yes") {
+            # Pin X11 CLIPBOARD only (never PRIMARY text highlight) to prevent Win32 clipboard deadlocks in Waterfox
+            $argsList += @(
+                "--clipboard-direction=both",
+                "--local-clipboard=CLIPBOARD",
+                "--remote-clipboard=CLIPBOARD"
+            )
+        }
+        $argsList += @(
             "--file-transfer=no",
             "--open-files=no",
             "--open-url=no",
@@ -291,6 +322,7 @@ function Connect-XpraTransport {
             "--notifications=no",
             "--tray=yes"
         )
+        return $argsList
     }
 
     # Prevent Win32 Xpra do_init() from locking %LOCALAPPDATA%\Xpra\Xpra.log and Fontconfig from writing non-UTF8 Cyrillic errors
@@ -316,8 +348,9 @@ function Connect-XpraTransport {
         $xpraArgs = & $buildXpraArgs $openglMode
         if ($ForceForeground) {
             Write-Info "Attaching hardened Xpra 6.x window transport in foreground ($clipFlag, $speakerFlag, opengl=$openglMode, title badge '$titleSuffix')..."
-            & $xpraExe @xpraArgs
-            return [int]$LASTEXITCODE
+            $fgArgStr = ConvertTo-Win32ArgString -ArgList $xpraArgs
+            $fgProc = Start-Process -FilePath $xpraExe -ArgumentList $fgArgStr -NoNewWindow -Wait -PassThru
+            return [int]$fgProc.ExitCode
         }
 
         $modesToTry = @($openglMode)
@@ -451,7 +484,16 @@ switch ($Action) {
         exit $rc
     }
     "attach" {
-        $rc = Connect-XpraTransport -Ip $ip -ForceForeground:$Foreground -AllowFlagDowngrade
+        $rc = Connect-XpraTransport -Ip $ip -ForceForeground:$Foreground
+        exit $rc
+    }
+    "fix-clipboard" {
+        $displayNum = ($Config["XPRA_DISPLAY"] -replace '^:', '')
+        Write-Info "Resetting Windows <-> VM clipboard sync on :$displayNum (keeps all VM windows open)..."
+        try { Set-Clipboard -Value "" -ErrorAction SilentlyContinue } catch {}
+        [void](Invoke-VmSsh -Ip $ip -User "dev" -KeyPath $Paths.DevKeyPath -KnownHostsPath $Paths.KnownHostsPath `
+            -RemoteCommand "if grep -qx 'XPRA_CLIPBOARD_FLAG=--clipboard=no' /etc/devinfra/xpra.env 2>/dev/null; then echo 'WARN: Server /etc/devinfra/xpra.env has --clipboard=no. Run: .\app-ctl.ps1 policy clipboard-on'; fi; xpra control :${displayNum} clipboard-direction disabled >/dev/null 2>&1 || true; sleep 0.2; xpra control :${displayNum} clipboard-direction both >/dev/null 2>&1 || true")
+        $rc = Connect-XpraTransport -Ip $ip -ForceForeground:$Foreground -ForceReconnect -ForceClipboard
         exit $rc
     }
     "policy" {

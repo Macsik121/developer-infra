@@ -1,0 +1,294 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# developer-infra v3.0 — Default Browser URL Guard for Waterfox (`devinfra-open-url`)
+# ==============================================================================
+# Registered as default http/https/html handler (xdg-open / x-www-browser / $BROWSER).
+# Runs strictly as unprivileged user `dev` on Xpra display `:100`.
+# Before opening any external link in Waterfox, performs a read-only zero-sudo
+# guest VPN tunnel check and prompts the user with a confirmation dialog that
+# also shows exact commands to verify VPN & exit IP on host and workstation.
+# ==============================================================================
+set -euo pipefail
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=${XDG_RUNTIME_DIR}/bus}"
+
+XPRA_DISPLAY_NUM="${XPRA_DISPLAY_NUM:-100}"
+export DISPLAY="${DISPLAY:-:${XPRA_DISPLAY_NUM}}"
+PROFILE_NAME="${DEVINFRA_WATERFOX_PROFILE:-default}"
+PROFILES_ROOT="${HOME}/.waterfox-profiles"
+APP_CTL_BIN="${DEVINFRA_APP_CTL_BIN:-/usr/local/bin/app-ctl}"
+WATERFOX_BIN="${WATERFOX_BIN:-}"
+
+resolve_waterfox_bin() {
+  if [[ -n "$WATERFOX_BIN" && -x "$WATERFOX_BIN" ]]; then
+    printf '%s' "$WATERFOX_BIN"
+    return 0
+  fi
+  local candidate
+  for candidate in /opt/waterfox/waterfox /usr/bin/waterfox /usr/local/bin/waterfox; do
+    if [[ -x "$candidate" ]]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  if command -v waterfox >/dev/null 2>&1; then
+    command -v waterfox
+    return 0
+  fi
+  return 1
+}
+
+normalize_and_validate_url() {
+  local raw="${1:-}"
+  if [[ -z "$raw" ]]; then
+    echo "ERROR: Usage: devinfra-open-url <http://...|https://...|file://...|path.html>" >&2
+    return 2
+  fi
+  if [[ "$raw" == *$'\n'* || "$raw" == *$'\r'* ]]; then
+    echo "ERROR: Refusing URL containing newline characters." >&2
+    return 2
+  fi
+  case "$raw" in
+    http://*|https://*|file://*)
+      printf '%s' "$raw"
+      return 0
+      ;;
+    *)
+      if [[ -f "$raw" ]]; then
+        local abs
+        abs="$(realpath -e -- "$raw" 2>/dev/null || printf '%s' "$raw")"
+        printf 'file://%s' "$abs"
+        return 0
+      fi
+      echo "ERROR: Refusing unsupported URL scheme or missing file: '${raw}'." >&2
+      return 2
+      ;;
+  esac
+}
+
+# Read-only, zero-sudo guest VPN probe (respects dev privilege boundary; never reads secrets).
+# Outputs: STATUS|DETAIL where STATUS is ACTIVE, DIRECT, or NOT_DETECTED.
+detect_guest_vpn_state() {
+  local svc_active=""
+  local unit
+  if command -v systemctl >/dev/null 2>&1; then
+    for unit in host-vpn.service devinfra-vpn.service devinfra-vpn.target sing-box.service; do
+      if systemctl is-active --quiet "$unit" 2>/dev/null; then
+        svc_active="$unit"
+        break
+      fi
+    done
+  fi
+
+  local tun_iface=""
+  if command -v ip >/dev/null 2>&1; then
+    tun_iface="$(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d@ -f1 | grep -E '^(sing-tun|tun[0-9]+|utun[0-9]+|wg[0-9]+)$' | head -n 1 || true)"
+  fi
+
+  local mode_val=""
+  local mf
+  for mf in /run/host-vpn/mode /run/devinfra-vpn/mode; do
+    if [[ -r "$mf" ]]; then
+      mode_val="$(tr -d ' \r\n' < "$mf" 2>/dev/null || true)"
+      [[ -n "$mode_val" ]] && break
+    fi
+  done
+
+  if [[ "$mode_val" == "direct" ]]; then
+    printf 'DIRECT|mode=direct (VPN bypass active!)'
+    return 0
+  fi
+
+  if [[ -n "$tun_iface" && -n "$svc_active" ]]; then
+    printf 'ACTIVE|service=%s, iface=%s%s' "$svc_active" "$tun_iface" "${mode_val:+, mode=$mode_val}"
+    return 0
+  fi
+  if [[ -n "$tun_iface" ]]; then
+    printf 'ACTIVE|iface=%s%s' "$tun_iface" "${mode_val:+, mode=$mode_val}"
+    return 0
+  fi
+  if [[ -n "$svc_active" ]]; then
+    printf 'NOT_DETECTED|service=%s active, but no TUN interface detected' "$svc_active"
+    return 0
+  fi
+
+  printf 'NOT_DETECTED|no active ubuntu-vpn service or TUN interface found'
+}
+
+build_dialog_text() {
+  local url="$1"
+  local vpn_status="$2"
+  local vpn_detail="$3"
+
+  local display_url="$url"
+  if [[ "${#display_url}" -gt 180 ]]; then
+    display_url="${display_url:0:177}..."
+  fi
+
+  local status_banner=""
+  case "$vpn_status" in
+    ACTIVE)
+      status_banner="Guest VPN quick-check: ACTIVE (${vpn_detail})"
+      ;;
+    DIRECT)
+      status_banner="WARNING: Guest VPN is in DIRECT mode (${vpn_detail})"
+      ;;
+    *)
+      status_banner="WARNING: ubuntu-vpn tunnel NOT detected (${vpn_detail})"
+      ;;
+  esac
+
+  cat <<EOF
+An application requested opening an external link in Waterfox:
+
+URL:
+${display_url}
+
+${status_banner}
+
+Before continuing, make sure ubuntu-vpn is active and using the expected exit node.
+How to check full VPN status & Exit IP:
+  - Windows host (PowerShell):
+      vpn-ctl.ps1 status   (or .\vpn-ctl.ps1 status)
+  - Inside workstation VM (as vmadmin):
+      .\run-env.ps1 shell -Admin
+      sudo vpn-ctl status
+
+Open this link in Waterfox now?
+EOF
+}
+
+confirm_open_url() {
+  local url="$1"
+  local vpn_status="$2"
+  local vpn_detail="$3"
+
+  local title="Developer Infra - Confirm Waterfox Link"
+  local -a extra_zenity=()
+  if [[ "$vpn_status" != "ACTIVE" ]]; then
+    title="WARNING: Check ubuntu-vpn before opening link"
+    extra_zenity+=(--default-cancel)
+  fi
+
+  local body
+  body="$(build_dialog_text "$url" "$vpn_status" "$vpn_detail")"
+
+  if command -v zenity >/dev/null 2>&1; then
+    local zerr="" zrc=0
+    zerr="$(zenity --question \
+      --no-markup \
+      --width=580 \
+      --title="$title" \
+      --ok-label="Open in Waterfox" \
+      --cancel-label="Cancel" \
+      "${extra_zenity[@]}" \
+      --text="$body" \
+      2>&1 >/dev/null)" || zrc=$?
+    if [[ "$zrc" -eq 0 ]]; then
+      return 0
+    fi
+    if [[ "$zrc" -eq 1 ]]; then
+      if [[ "$zerr" == *"cannot open display"* || "$zerr" == *"Cannot open display"* ]]; then
+        echo "ERROR: Could not open VPN confirmation dialog on DISPLAY=${DISPLAY}: ${zerr}" >&2
+        return 2
+      fi
+      return 1
+    fi
+    if [[ -n "$zerr" ]]; then
+      echo "ERROR: zenity dialog failed (exit=${zrc}): ${zerr}" >&2
+    fi
+    return 2
+  fi
+
+  if [[ -t 0 ]]; then
+    printf '%s\n' "$body" >&2
+    local ans=""
+    read -r -p "Open in Waterfox? [y/N]: " ans
+    [[ "$ans" =~ ^[Yy]$ ]]
+    return $?
+  fi
+
+  echo "ERROR: zenity is not installed; refusing to open URL silently without VPN confirmation." >&2
+  echo "Install zenity via vmadmin: sudo apt-get update && sudo apt-get install -y --no-install-recommends zenity xdg-utils" >&2
+  return 2
+}
+
+notify_launch_error() {
+  local msg="$1"
+  echo "$msg" >&2
+  if command -v zenity >/dev/null 2>&1; then
+    zenity --warning \
+      --no-markup \
+      --width=520 \
+      --title="Developer Infra - Waterfox Launch Error" \
+      --text="$msg" \
+      2>/dev/null || true
+  fi
+}
+
+open_in_waterfox() {
+  local url="$1"
+
+  # Delegate to app-ctl as the single source of truth for launching or opening a tab in Waterfox.
+  if [[ -x "$APP_CTL_BIN" ]]; then
+    local app_err="" app_rc=0
+    app_err="$("$APP_CTL_BIN" launch waterfox --profile "$PROFILE_NAME" --url "$url" 2>&1 >/dev/null)" || app_rc=$?
+    if [[ "$app_rc" -ne 0 ]]; then
+      notify_launch_error "${app_err:-ERROR: app-ctl failed to open Waterfox (exit=${app_rc}). Try running '.\app-ctl.ps1 restart waterfox' once.}"
+      return "$app_rc"
+    fi
+    return 0
+  fi
+
+  local wf_bin
+  wf_bin="$(resolve_waterfox_bin || true)"
+  if [[ -z "$wf_bin" ]]; then
+    notify_launch_error "ERROR: Waterfox binary not found. Run via vmadmin: sudo /usr/local/sbin/install-waterfox.sh"
+    return 1
+  fi
+
+  local profile_dir="${PROFILES_ROOT}/${PROFILE_NAME}"
+  mkdir -p "$profile_dir"
+  chmod 0700 "$profile_dir"
+
+  nohup setsid env \
+    DISPLAY="$DISPLAY" \
+    XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+    DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
+    XDG_SESSION_TYPE=x11 \
+    MOZ_ENABLE_WAYLAND=0 \
+    GDK_BACKEND=x11 \
+    GTK_USE_PORTAL=0 \
+    "$wf_bin" --new-instance --profile "$profile_dir" "$url" \
+    >/dev/null 2>&1 </dev/null &
+}
+
+main() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    echo "ERROR: devinfra-open-url must run as unprivileged user 'dev', not root." >&2
+    exit 1
+  fi
+
+  local url
+  url="$(normalize_and_validate_url "${1:-}")"
+
+  local probe vpn_status vpn_detail
+  probe="$(detect_guest_vpn_state)"
+  vpn_status="${probe%%|*}"
+  vpn_detail="${probe#*|}"
+
+  local confirm_rc=0
+  confirm_open_url "$url" "$vpn_status" "$vpn_detail" || confirm_rc=$?
+  if [[ "$confirm_rc" -eq 1 ]]; then
+    exit 0
+  elif [[ "$confirm_rc" -ne 0 ]]; then
+    exit "$confirm_rc"
+  fi
+
+  open_in_waterfox "$url"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

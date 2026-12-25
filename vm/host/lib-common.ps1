@@ -93,6 +93,53 @@ function Parse-EnvFile {
     return $map
 }
 
+$script:VerifiedKeyPaths = @{}
+
+function Test-IsPureAscii {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $true }
+    return ($Text -notmatch '[^\x00-\x7F]')
+}
+
+function Resolve-LiveHyperVDataDir {
+    param([Parameter(Mandatory)][string]$VmName)
+    try {
+        if (-not (Get-Command Get-VMHardDiskDrive -ErrorAction SilentlyContinue)) {
+            return ""
+        }
+        $disks = @(Get-VMHardDiskDrive -VMName $VmName -ErrorAction SilentlyContinue)
+        foreach ($d in $disks) {
+            $vhdPath = [string]$d.Path
+            if ([string]::IsNullOrWhiteSpace($vhdPath)) { continue }
+            # Standard layout: <DataDir>\vms\<VmName>\<VmName>.vhdx
+            $vmDir = Split-Path -Parent $vhdPath
+            if (-not $vmDir) { continue }
+            $vmsDir = Split-Path -Parent $vmDir
+            if (-not $vmsDir) { continue }
+            if ((Split-Path -Leaf $vmsDir) -ieq "vms") {
+                $candidateDataDir = Split-Path -Parent $vmsDir
+                if (-not [string]::IsNullOrWhiteSpace($candidateDataDir) -and (Test-Path -LiteralPath $candidateDataDir)) {
+                    return $candidateDataDir
+                }
+            }
+        }
+        $vm = Get-VM -Name $VmName -ErrorAction SilentlyContinue
+        if ($vm -and -not [string]::IsNullOrWhiteSpace($vm.Path)) {
+            $vmPath = [string]$vm.Path
+            $parent = Split-Path -Parent $vmPath
+            if ($parent -and (Split-Path -Leaf $parent) -ieq "vms") {
+                $candidateDataDir = Split-Path -Parent $parent
+                if (-not [string]::IsNullOrWhiteSpace($candidateDataDir) -and (Test-Path -LiteralPath $candidateDataDir)) {
+                    return $candidateDataDir
+                }
+            }
+        }
+    } catch {
+        # Best effort only (Hyper-V module or group membership may not be ready during -Preflight)
+    }
+    return ""
+}
+
 function Get-DevVmConfig {
     param([string]$RepoRoot)
 
@@ -104,11 +151,15 @@ function Get-DevVmConfig {
     }
 
     $cfg = Parse-EnvFile -Path $examplePath
+    $explicitDataDir = $false
     if (Test-Path -LiteralPath $localPath) {
         $overrides = Parse-EnvFile -Path $localPath
         foreach ($k in $overrides.Keys) {
             if ($script:ForbiddenSecretKeys -contains $k.ToUpperInvariant()) {
                 throw "SECURITY VIOLATION (D6/D14): Secret key '$k' is forbidden in devvm.env. Configure VPN secrets via '.\vpn-ctl.ps1 setup' after clean-base snapshot."
+            }
+            if ($k -eq "VM_DATA_DIR" -and -not [string]::IsNullOrWhiteSpace($overrides[$k])) {
+                $explicitDataDir = $true
             }
             $cfg[$k] = $overrides[$k]
         }
@@ -132,7 +183,39 @@ function Get-DevVmConfig {
     if ([string]::IsNullOrWhiteSpace($cfg["VM_BLOCK_HOST_LAN"])) { $cfg["VM_BLOCK_HOST_LAN"] = "1" }
     if ([string]::IsNullOrWhiteSpace($cfg["VPN_AUTO_SYNC_TZ"])) { $cfg["VPN_AUTO_SYNC_TZ"] = "1" }
 
-    $cfg["VM_DATA_DIR_RESOLVED"] = Expand-HostPath $cfg["VM_DATA_DIR"]
+    $resolvedDir = Expand-HostPath $cfg["VM_DATA_DIR"]
+    $dataDirSource = if ($explicitDataDir) { "devvm.env" } else { "default" }
+
+    # Permanent fix for split-brain SSH keys (C:\devinfra-vm vs %USERPROFILE%\.devinfra-vm):
+    # Query Hyper-V for the live VM's actual VHDX directory and use its matching keys folder.
+    $vmName = $cfg["VM_NAME"]
+    $liveDataDir = Resolve-LiveHyperVDataDir -VmName $vmName
+    if (-not [string]::IsNullOrWhiteSpace($liveDataDir)) {
+        $liveDevKey = Join-Path (Join-Path $liveDataDir "keys") "${vmName}_dev_ed25519"
+        $normResolved = $resolvedDir.TrimEnd('\', '/')
+        $normLive     = $liveDataDir.TrimEnd('\', '/')
+        if ((Test-Path -LiteralPath $liveDevKey) -and ($normResolved -ine $normLive)) {
+            if ($explicitDataDir) {
+                Write-WarnMsg "Live Hyper-V VM '$vmName' resides in '$liveDataDir' (not '$resolvedDir' from devvm.env). Using '$liveDataDir' to match active SSH keys."
+            }
+            $resolvedDir = $liveDataDir
+            $dataDirSource = "hyperv-autodetect"
+        }
+    } elseif (-not $explicitDataDir) {
+        # No live VM yet and devvm.env did not pin VM_DATA_DIR: avoid Cyrillic/non-ASCII profile paths on Windows OpenSSH/Xpra
+        if (-not (Test-IsPureAscii $resolvedDir)) {
+            $asciiCandidate = "C:\devinfra-vm"
+            $asciiDevKey = Join-Path (Join-Path $asciiCandidate "keys") "${vmName}_dev_ed25519"
+            $curDevKey   = Join-Path (Join-Path $resolvedDir "keys") "${vmName}_dev_ed25519"
+            if ((Test-Path -LiteralPath $asciiDevKey) -or (-not (Test-Path -LiteralPath $curDevKey))) {
+                $resolvedDir = $asciiCandidate
+                $dataDirSource = "ascii-default"
+            }
+        }
+    }
+
+    $cfg["VM_DATA_DIR_RESOLVED"] = $resolvedDir
+    $cfg["VM_DATA_DIR_SOURCE"]   = $dataDirSource
     return $cfg
 }
 
@@ -177,13 +260,59 @@ function Protect-PrivateKeyAcl {
     # *S-1-5-32-545 = Users, *S-1-5-11 = Authenticated Users, *S-1-1-0 = Everyone
     # Owner-only (F) equals Unix 0600 (read+write for owner, zero access for others).
     $userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $grantSpec = if (Test-Path -LiteralPath $KeyPath -PathType Container) { "*${userSid}:(OI)(CI)(F)" } else { "*${userSid}:(F)" }
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        & icacls.exe $KeyPath /inheritance:r /grant:r "*${userSid}:(F)" /remove "*S-1-5-32-545" "*S-1-5-11" "*S-1-1-0" 2>$null | Out-Null
+        & icacls.exe $KeyPath /inheritance:r /grant:r $grantSpec /remove "*S-1-5-32-545" "*S-1-5-11" "*S-1-1-0" 2>$null | Out-Null
     } finally {
         $ErrorActionPreference = $prevEap
     }
+}
+
+function Ensure-UsableSshKey {
+    param([Parameter(Mandatory)][string]$KeyPath)
+    if (-not (Test-Path -LiteralPath $KeyPath)) {
+        throw "SSH private key not found at '$KeyPath'. Run '.\run-env.ps1 doctor' to check VM_DATA_DIR and Hyper-V VM location."
+    }
+    if ($script:VerifiedKeyPaths.ContainsKey($KeyPath)) {
+        $cached = [string]$script:VerifiedKeyPaths[$KeyPath]
+        if (Test-Path -LiteralPath $cached) {
+            return $cached
+        }
+    }
+
+    Protect-PrivateKeyAcl -KeyPath $KeyPath
+    $safePath = Get-ShortOrNormalPath -Path $KeyPath
+
+    # If NTFS 8.3 short names are disabled on a non-ASCII Windows profile (e.g. Cyrillic username),
+    # mirror the key into an owner-only (0600) pure-ASCII cache path so Win32-OpenSSH never fails to load it.
+    if (-not (Test-IsPureAscii $safePath)) {
+        $userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $sidHash = ([BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($userSid))) -replace '-', '').Substring(0, 12).ToLowerInvariant()
+            $keyHash = ([BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($KeyPath.ToLowerInvariant()))) -replace '-', '').Substring(0, 12).ToLowerInvariant()
+        } finally {
+            $sha.Dispose()
+        }
+        $cacheDir = Join-Path "C:\Users\Public" ("devinfra-keys-" + $sidHash)
+        Ensure-Directory $cacheDir
+        Protect-PrivateKeyAcl -KeyPath $cacheDir
+
+        $cacheKey = Join-Path $cacheDir ($keyHash + "_" + (Split-Path -Leaf $KeyPath))
+        if (-not (Test-Path -LiteralPath $cacheKey)) {
+            New-Item -ItemType File -Path $cacheKey -Force | Out-Null
+        }
+        Protect-PrivateKeyAcl -KeyPath $cacheKey
+        $srcBytes = [System.IO.File]::ReadAllBytes($KeyPath)
+        [System.IO.File]::WriteAllBytes($cacheKey, $srcBytes)
+        Protect-PrivateKeyAcl -KeyPath $cacheKey
+        $safePath = $cacheKey
+    }
+
+    $script:VerifiedKeyPaths[$KeyPath] = $safePath
+    return $safePath
 }
 
 function Ensure-DevSshConfig {
@@ -195,7 +324,7 @@ function Ensure-DevSshConfig {
     if (Test-Path -LiteralPath $Paths.DevSshConfigPath) {
         Protect-PrivateKeyAcl -KeyPath $Paths.DevSshConfigPath
     }
-    $keySafe   = (Get-ShortOrNormalPath -Path $Paths.DevKeyPath).Replace('\', '/')
+    $keySafe   = (Ensure-UsableSshKey -KeyPath $Paths.DevKeyPath).Replace('\', '/')
     $knownSafe = (Get-ShortOrNormalPath -Path $Paths.KnownHostsPath).Replace('\', '/')
     $content = @(
         "Host *",
@@ -346,7 +475,11 @@ function Get-SshBaseArgs {
         [Parameter(Mandatory)][string]$KeyPath,
         [Parameter(Mandatory)][string]$KnownHostsPath
     )
-    $keySafe   = Get-ShortOrNormalPath -Path $KeyPath
+    $keySafe = Ensure-UsableSshKey -KeyPath $KeyPath
+    if (-not (Test-Path -LiteralPath $KnownHostsPath)) {
+        Ensure-Directory (Split-Path -Parent $KnownHostsPath)
+        New-Item -ItemType File -Path $KnownHostsPath -Force | Out-Null
+    }
     $knownSafe = Get-ShortOrNormalPath -Path $KnownHostsPath
     return @(
         "-i", $keySafe,
@@ -358,6 +491,75 @@ function Get-SshBaseArgs {
         "-o", "ServerAliveInterval=15",
         "-o", "ServerAliveCountMax=3"
     )
+}
+
+function ConvertTo-Win32ArgString {
+    param([string[]]$ArgList)
+    $quoted = foreach ($a in $ArgList) {
+        if ($null -eq $a -or $a.Length -eq 0) {
+            '""'
+        } elseif ($a -notmatch '[\s"]') {
+            $a
+        } else {
+            $sb = New-Object System.Text.StringBuilder
+            [void]$sb.Append('"')
+            $bs = 0
+            for ($i = 0; $i -lt $a.Length; $i++) {
+                $ch = $a[$i]
+                if ($ch -eq '\') {
+                    $bs++
+                } elseif ($ch -eq '"') {
+                    [void]$sb.Append('\', $bs * 2 + 1)
+                    [void]$sb.Append('"')
+                    $bs = 0
+                } else {
+                    if ($bs -gt 0) {
+                        [void]$sb.Append('\', $bs)
+                        $bs = 0
+                    }
+                    [void]$sb.Append($ch)
+                }
+            }
+            if ($bs -gt 0) {
+                [void]$sb.Append('\', $bs * 2)
+            }
+            [void]$sb.Append('"')
+            $sb.ToString()
+        }
+    }
+    return ($quoted -join " ")
+}
+
+function Invoke-VmSshInteractive {
+    param(
+        [Parameter(Mandatory)][string]$Ip,
+        [Parameter(Mandatory)][string]$User,
+        [Parameter(Mandatory)][string]$KeyPath,
+        [Parameter(Mandatory)][string]$KnownHostsPath,
+        [string]$RemoteCommand = ""
+    )
+
+    $ssh = Get-Command ssh.exe -ErrorAction SilentlyContinue
+    if (-not $ssh) {
+        throw "Windows OpenSSH client (ssh.exe) not found."
+    }
+
+    $sshArgs = @(Get-SshBaseArgs -KeyPath $KeyPath -KnownHostsPath $KnownHostsPath)
+    $sshArgs += "-t"
+    $sshArgs += "${User}@${Ip}"
+    if (-not [string]::IsNullOrEmpty($RemoteCommand)) {
+        $sshArgs += $RemoteCommand
+    }
+
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        # Void function (no return value, never assign to $rc): keeps Win32 console
+        # handles unredirected so SSH prompt, colors, and TUI apps render live.
+        & $ssh.Source @sshArgs
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
 }
 
 function Invoke-VmSsh {
@@ -377,13 +579,13 @@ function Invoke-VmSsh {
         throw "Windows OpenSSH client (ssh.exe) not found."
     }
 
-    $args = @(Get-SshBaseArgs -KeyPath $KeyPath -KnownHostsPath $KnownHostsPath)
+    $sshArgs = @(Get-SshBaseArgs -KeyPath $KeyPath -KnownHostsPath $KnownHostsPath)
     if ($Interactive) {
-        $args += "-t"
+        $sshArgs += "-t"
     }
-    $args += "${User}@${Ip}"
+    $sshArgs += "${User}@${Ip}"
     if (-not [string]::IsNullOrEmpty($RemoteCommand)) {
-        $args += $RemoteCommand
+        $sshArgs += $RemoteCommand
     }
 
     $prevEap = $ErrorActionPreference
@@ -391,10 +593,9 @@ function Invoke-VmSsh {
     $ErrorActionPreference = "Continue"
     try {
         if ($Interactive) {
-            $quotedArgs = @($args | ForEach-Object {
-                if ($_ -match '\s') { "`"$_`"" } else { $_ }
-            })
-            $proc = Start-Process -FilePath $ssh.Source -ArgumentList $quotedArgs -NoNewWindow -Wait -PassThru
+            # Start-Process -NoNewWindow inherits real console handles even when caller assigns $rc = Invoke-VmSsh
+            $argLine = ConvertTo-Win32ArgString -ArgList $sshArgs
+            $proc = Start-Process -FilePath $ssh.Source -ArgumentList $argLine -NoNewWindow -Wait -PassThru
             return [int]$proc.ExitCode
         }
         try {
@@ -404,15 +605,15 @@ function Invoke-VmSsh {
             $prevOutEnc = $null
         }
         if ($null -ne $StdinText) {
-            $StdinText | & $ssh.Source @args | Out-Host
+            $StdinText | & $ssh.Source @sshArgs | Out-Host
             return [int]$LASTEXITCODE
         }
         if ($Quiet) {
-            & $ssh.Source @args 2>$null | Out-Null
+            & $ssh.Source @sshArgs 2>$null | Out-Null
             return [int]$LASTEXITCODE
         }
 
-        & $ssh.Source @args | Out-Host
+        & $ssh.Source @sshArgs | Out-Host
         return [int]$LASTEXITCODE
     } finally {
         if ($null -ne $prevOutEnc) {

@@ -6,22 +6,21 @@
 
 ---
 
-## Инцидент #01 — `Permission denied (publickey)` после клонирования в новую папку
+## Инцидент #01 — `Permission denied (publickey)` из-за разъехавшегося `VM_DATA_DIR`, дублирующихся папок ключей, ACL или ручного `ssh`
 
-- **Симптом:** `.\run-env.ps1 status` показывает `Running` и чекпоинты, а `.\run-env.ps1 up` и `.\run-env.ps1 sync-guest` падают с `Permission denied (publickey)` для `dev@<ip>` и `vmadmin@<ip>`.
-- **Причина:** `devvm.env` находится в `.gitignore`. В новом клоне без `devvm.env` скрипты берут дефолтный `VM_DATA_DIR=%USERPROFILE%\.devinfra-vm`, где либо нет ключей, либо лежит другая пара ключей, тогда как рабочая VM создавалась с ключами в `C:\devinfra-vm\keys\`.
-- **Быстрая диагностика (PowerShell):**
+- **Симптом:** `.\run-env.ps1 status` показывает `Running`, а SSH-команды (`up`, `sync-guest`, `file-ctl.ps1`, ручной `ssh -i`/`ssh -F`) падают с `Permission denied (publickey)` для `dev@<ip>` или `vmadmin@<ip>`.
+- **Первопричины (4 сценария):**
+  1. `devvm.env` находится в `.gitignore` и не входит в релизный zip — после распаковки в новую папку скрипты откатывались на `%USERPROFILE%\.devinfra-vm`, тогда как живая VM хранила VHDX и ключи в `C:\devinfra-vm` (или наоборот).
+  2. На диске одновременно оставались две папки ключей (`C:\devinfra-vm\keys` и `%USERPROFILE%\.devinfra-vm\keys`), и ручной `ssh` брал устаревший ключ от предыдущей VM.
+  3. На кириллическом профиле Windows (`C:\Users\максим`) без NTFS 8.3 коротких имён или при сбитых правах NTFS (`icacls`) клиент `Win32-OpenSSH` молча отвергал приватный ключ.
+- **Исправлено в коде навсегда (`vm/host/lib-common.ps1` + `run-env.ps1`):**
+  1. **Автоопределение `VM_DATA_DIR` напрямую из Hyper-V (`Resolve-LiveHyperVDataDir`):** `Get-DevVmConfig` сам читает реальный путь к `.vhdx` живой VM в Hyper-V и автоматически берёт парную ей папку `keys\`, даже если `devvm.env` отсутствует или указывает на старый путь. Для новых VM на не-ASCII профиле Windows дефолт автоматически смещается в чистый ASCII `C:\devinfra-vm`.
+  2. **Авто-ACL и ASCII-защита ключей (`Ensure-UsableSshKey`):** перед каждым SSH/SCP-вызовом ключ автоматически проверяется на существование, закрывается owner-only NTFS ACL (`icacls`), а если путь всё равно остаётся не-ASCII (8.3 отключены) — зеркалируется с правами `0600` в чистый ASCII-кэш.
+  3. **Детектор дублирующих папок ключей в `.\run-env.ps1 doctor`:** проверки `host.vm-datadir` и `host.key-duplicates` сразу показывают активную папку ключей и дают точную команду удаления устаревшего дубликата.
+  4. **Штатная команда `.\run-env.ps1 exec <cmd>`:** позволяет вызывать любые Linux CLI/TUI-команды с хоста (например, `.\run-env.ps1 exec agy`) с автоподбором IP/ключа, `bash -lc`, TTY и `DISPLAY`/`BROWSER` без ручного `ssh`.
+- **Быстрая проверка и очистка дублей на существующем ПК:**
   ```powershell
-  . .\vm\host\lib-common.ps1
-  $cfg = Get-DevVmConfig -RepoRoot (Get-Location).Path
-  $p   = Get-DevVmPaths -Config $cfg
-  Write-Host "DATA_DIR=$($cfg['VM_DATA_DIR_RESOLVED'])  DevKey=$(Test-Path $p.DevKeyPath)  AdminKey=$(Test-Path $p.AdminKeyPath)"
-  Get-ChildItem C:\devinfra-vm\keys, "$env:USERPROFILE\.devinfra-vm\keys" -ErrorAction SilentlyContinue | Format-Table FullName, LastWriteTime
-  ```
-- **Решение:** создать `devvm.env` в корне клона с путём к той же `VM_DATA_DIR`:
-  ```powershell
-  Set-Content -Path .\devvm.env -Value "VM_DATA_DIR=C:\devinfra-vm" -Encoding ASCII
-  .\run-env.ps1 up
+  .\run-env.ps1 doctor
   ```
 
 ---
@@ -106,15 +105,20 @@
 
 ---
 
-## Инцидент #06 — Буфер обмена работает внутри VM, но не VM ↔ Windows
+## Инцидент #06 — Буфер обмена не работает VM ↔ Windows или «отваливается» через время в Waterfox
 
-- **Симптом:** между окнами внутри VM копирование работает, но на Windows-хост текст не попадает даже с `-Clipboard`.
-- **Причина:**
-  1. На сервере в `/etc/devinfra/xpra.env` стояло `--clipboard=no` (или строка была испорчена при ручной правке, например `>> XPRA_CLIPBOARD_FLAG=...`, из-за чего `systemd` её игнорировал).
-  2. Ранее `app-ctl.ps1` переиспользовал уже запущенный фоновый клиент Xpra, даже если новый вызов пришёл с другими флагами `-Clipboard` / `-Audio`.
+- **Симптом:** между окнами внутри VM копирование работает, но на Windows-хост текст не попадает либо перестаёт копироваться через 10–30 минут работы в Waterfox.
+- **Причина (4 фактора):**
+  1. На сервере в `/etc/devinfra/xpra.env` стояло `--clipboard=no` (или строка была испорчена при ручной правке).
+  2. Без явной привязки к X11-буферу `CLIPBOARD` Xpra 6.x на Windows синхронизировал и выделение мышью `PRIMARY` (каждое выделение текста в Waterfox дёргало Win32-хуки Windows 11 / `Win+V`, вызывая залипание/таймаут буфера).
+  3. Повторный `.\app-ctl.ps1 attach` без `-Clipboard` ранее молча сбрасывал активную сессию обратно на `--clipboard=no`.
+  4. На русской раскладке (`РУС`) `Ctrl+C`/`Ctrl+V` может игнорироваться, если на `:100` активна только раскладка `us` (см. Инцидент #10).
 - **Исправлено в коде:**
-  - `app-ctl.ps1`: отслеживает активные флаги в `xpra-<VmName>.flags` и автоматически переподключает локальный вьювер при смене `-Clipboard` / `-Audio` (окна VM не закрываются).
-  - `app-ctl.ps1 policy clipboard-on | clipboard-off | show`: безопасно и атомарно правит `/etc/devinfra/xpra.env` через `vmadmin` без ручного `sed`.
+  - `app-ctl.ps1`: при включённом буфере (`-Clipboard` или `XPRA_CLIPBOARD_DEFAULT=1`) жёстко передаются **`--clipboard-direction=both --local-clipboard=CLIPBOARD --remote-clipboard=CLIPBOARD`** (синхронизируется только `Ctrl+C`/`Ctrl+V`, без спама от выделения мышью `PRIMARY`); `attach` сохраняет активные флаги; добавлена быстрая команда сброса залипшего буфера без закрытия окон VM:
+    ```powershell
+    .\app-ctl.ps1 fix-clipboard
+    ```
+  - `app-ctl.ps1 policy clipboard-on | clipboard-off | show`: безопасно и атомарно правит `/etc/devinfra/xpra.env` через `vmadmin`.
 - **Проверка живого состояния Xpra (внутри VM под `dev`):**
   ```bash
   cat /etc/devinfra/xpra.env
@@ -281,6 +285,39 @@
 - **Исправлено в коде:**
   - `devvm.env.example` + `app-ctl.ps1`: дефолт изменён на **`XPRA_OPENGL=noprobe`** (включает GPU OpenGL без дочернего `glprobe.py`); если в старом `devvm.env` осталось `probe` на не-ASCII профиле — автоматически переключается на `noprobe`.
   - `app-ctl.ps1`: выставляется ASCII-каталог **`XDG_CACHE_HOME=<DataDir>\xpra-cache`** (через 8.3 `Get-ShortOrNormalPath`) для Fontconfig, время проверки раннего падения увеличено до 3.5с, и при раннем выходе Xpra с GPU автоматически выполняется повторный запуск с **`--opengl=no`** + вывод хвоста `err.log` в консоль.
+
+---
+
+## Инцидент #15 — Ошибка авто-детекта бинарника после установки `.deb` в `/opt/` (Android Studio / `asfp`, JetBrains, Chrome) и таймаут стороннего APT-зеркала
+
+- **Симптом:** при установке `.deb` через `devinfra-app-install.sh wizard` (например, `asfp` — Android Studio for Platform, 1.58 GB) пакет успешно распаковывается в `/opt/android-studio-for-platform`, но скрипт завершается ошибкой:
+  `ERROR: Package 'asfp' installed, but could not auto-detect its GUI binary.` с пустым списком `Candidate binaries in package:`; попутно `apt-get update` долго ждёт при таймауте стороннего репозитория (`download.opensuse.org`), а `apt` выводит предупреждение `_apt (13: Permission denied)` на временную папку `/tmp/devinfra-app-deb.*`.
+- **Первопричины:**
+  1. `detect_bin_from_package()` и `list_package_candidate_bins()` искали бинарники только в `/usr/bin` и `/usr/local/bin`, полностью игнорируя `/opt/<app>/bin/*` и `/opt/<vendor>/<app>/*`, а также файлы, распакованные `postinst`-скриптом пакета вне `dpkg -L`.
+  2. `extract_desktop_exec_bin()` не разворачивал `Exec=/bin/sh -c "..."` и не отбрасывал голый `/bin/sh`.
+  3. `apt-get update` без таймаутов и fallback зависал на проблемных сторонних зеркалах, а временная папка `mktemp -d` имела права `0700` (нечитаемо для `_apt`).
+  4. При неудачном авто-детекте в интерактивном `wizard` скрипт сразу завершался ошибкой вместо предложения выбрать найденный бинарник прямо на месте.
+- **Исправлено в коде (`vm/guest/bin/devinfra-app-install.sh`):**
+  - `detect_bin_from_package()` теперь сканирует `/opt` (глубина 1–3, включая `postinst`-распаковки через до/после снапшот `snapshot_bin_candidates`), отфильтровывает служебные файлы (`fsnotifier`, `format.sh`, `jbr/`, `lib/`, `chrome-sandbox` и др.) и приоритетно распознаёт известные лаунчеры (`studio`, `studio.sh`, `idea`, `pycharm`, `code`, `dbeaver`, `google-chrome` и др.).
+  - `extract_desktop_exec_bin()` разворачивает `sh -c`/`bash -c` и никогда не регистрирует голую оболочку.
+  - `apt_update_resilient()` ограничивает таймаут зеркал (15s, 1 retry) и не срывает установку `.deb` из-за временного падения стороннего репозитория; для скачанных `.deb` выставляются права `0755`/`0644` (убирает предупреждение `_apt`).
+  - В интерактивном терминале (`wizard`) добавлен `prompt_fallback_bin()`: если авто-детект не смог однозначно выбрать бинарник, показывается пронумерованный список кандидатов с возможностью выбрать его сразу без ручного `register`.
+
+---
+
+## Инцидент #16 — Ссылки из IDE (Android Studio и др.) не открываются в Waterfox или открываются без подтверждения VPN; быстрая диагностика (`doctor`)
+
+- **Симптом:** при клике по внешней ссылке или OAuth-кнопке внутри IDE (`Android Studio`, `VS Code` и др.) на headless Ubuntu VM ничего не происходит (`xdg-open` отсутствует или не знает браузера по умолчанию), а если Waterfox уже был открыт со старым флагом `--no-remote`, попытка открыть новую вкладку (`--new-tab`) завершается ошибкой `Waterfox is already running, but is not responding`. Кроме того, перед работой не хватало единой быстрой проверки здоровья хоста и VM без генерации длинного `diag-*.txt`.
+- **Исправлено в коде:**
+  - **`vm/guest/bin/devinfra-open-url` + `vm/guest/desktop/devinfra-waterfox-guard.desktop`:** зарегистрирован как системный браузер по умолчанию (`xdg-open`, `mimeapps.list`, `x-www-browser`, `gnome-www-browser`, `$BROWSER`). Перед передачей URL в `app-ctl launch waterfox` выполняет read-only проверку VPN без `sudo` и показывает диалог Zenity (`--no-markup`, `--default-cancel` при неактивном/direct VPN) с подсказками `vpn-ctl.ps1 status` и `sudo vpn-ctl status`.
+  - **`vm/guest/bin/app-ctl`:** Waterfox переведён с `--no-remote` на `--new-instance`, а открытие `--new-tab` при уже работающем браузере выполняется синхронно с прокинутыми `XDG_RUNTIME_DIR` / `DBUS_SESSION_BUS_ADDRESS` и явной ошибкой/подсказкой (вместо тихого проглатывания в фоне).
+  - **`run-env.ps1 doctor`:** добавлена быстрая команда `PASS`/`WARN`/`FAIL` проверки хоста и VM (доступ Hyper-V, Xpra, ключи, зависший клиент Xpra на старом IP, SSH `dev` и отсутствие `sudo`, `DEVINFRA_VM_LAN_GUARD`, `xpra@100`, браузер по умолчанию + `x-www-browser`, дрейф часов `chrony`, диск `/`, состояние `ubuntu-vpn` и все гостевые скрипты).
+- **Применение на уже работающей VM (без пересоздания):**
+  ```powershell
+  .\run-env.ps1 sync-guest
+  .\app-ctl.ps1 restart waterfox   # 1 раз, если Waterfox был открыт до обновления (--no-remote -> --new-instance)
+  .\run-env.ps1 doctor
+  ```
 
 ---
 

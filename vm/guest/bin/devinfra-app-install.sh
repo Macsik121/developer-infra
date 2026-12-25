@@ -13,10 +13,14 @@ APPS_DIR="/etc/devinfra/apps.d"
 DEV_APPS_DIR="/home/dev/.config/devinfra/apps.d"
 VM_CONF="/etc/devinfra/vm.conf"
 TMP_DIR=""
+SNAP_DIR=""
 
 cleanup() {
   if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
     rm -rf "$TMP_DIR"
+  fi
+  if [[ -n "$SNAP_DIR" && -d "$SNAP_DIR" ]]; then
+    rm -rf "$SNAP_DIR"
   fi
 }
 trap cleanup EXIT
@@ -149,18 +153,29 @@ extract_desktop_exec_bin() {
   [[ -n "$exec_line" ]] || return 1
   if command -v python3 >/dev/null 2>&1; then
     first_tok="$(python3 -c '
-import shlex, sys
-try:
-    toks = shlex.split(sys.argv[1])
-except Exception:
-    toks = sys.argv[1].split()
-i = 0
-if i < len(toks) and toks[i] == "env":
-    i += 1
-while i < len(toks) and "=" in toks[i] and not toks[i].startswith("/"):
-    i += 1
-if i < len(toks):
-    print(toks[i])
+import os, shlex, sys
+def pick_cmd(raw):
+    try:
+        toks = shlex.split(raw)
+    except Exception:
+        toks = raw.split()
+    i = 0
+    if i < len(toks) and os.path.basename(toks[i]) == "env":
+        i += 1
+    while i < len(toks) and "=" in toks[i] and not toks[i].startswith("/"):
+        i += 1
+    if i >= len(toks):
+        return ""
+    cmd = toks[i]
+    base = os.path.basename(cmd)
+    if base in ("sh", "bash", "dash", "zsh") and i + 2 < len(toks) and toks[i + 1] in ("-c", "-lc"):
+        inner = pick_cmd(toks[i + 2])
+        if inner:
+            return inner
+    return cmd
+res = pick_cmd(sys.argv[1])
+if res and os.path.basename(res) not in ("sh", "bash", "dash", "zsh", "env"):
+    print(res)
 ' "$exec_line" 2>/dev/null || true)"
   else
     first_tok="$(awk '{
@@ -172,9 +187,22 @@ if i < len(toks):
         print $i
       }
     }' <<< "$exec_line")"
+    case "$(basename "${first_tok:-}")" in
+      sh|bash|dash|zsh|env|"") first_tok="" ;;
+    esac
   fi
   [[ -n "$first_tok" ]] || return 1
   resolve_bin_path "$first_tok"
+}
+
+is_ignored_opt_subpath() {
+  local path="$1"
+  case "$path" in
+    */lib/*|*/lib64/*|*/jre/*|*/jbr/*|*/plugins/*|*/resources/*|*/locales/*|*/node_modules/*|*/share/*|*/doc/*)
+      return 0
+      ;;
+  esac
+  return 1
 }
 
 snapshot_bin_candidates() {
@@ -185,6 +213,10 @@ snapshot_bin_candidates() {
       [[ -d "$d" ]] || continue
       find "$d" -maxdepth 1 \( -type f -o -type l \) 2>/dev/null || true
     done
+    if [[ -d /opt ]]; then
+      find /opt -mindepth 2 -maxdepth 4 \( -type f -o -type l \) -perm /111 2>/dev/null \
+        | grep -Ev '/(lib|lib64|jre|jbr|plugins|resources|locales|node_modules|share|doc)/' || true
+    fi
   } | sort -u > "$out_file"
 }
 
@@ -199,9 +231,106 @@ snapshot_desktop_files() {
   } | sort -u > "$out_file"
 }
 
+apt_update_resilient() {
+  echo "[devinfra-app] Updating APT package lists..."
+  if ! DEBIAN_FRONTEND=noninteractive apt-get update -y \
+      -o Acquire::Retries=1 \
+      -o Acquire::http::Timeout=15 \
+      -o Acquire::https::Timeout=15; then
+    echo "WARN: apt-get update reported a mirror error (e.g. third-party repo timeout); continuing with cached package lists." >&2
+  fi
+}
+
+is_helper_bin_name() {
+  local base="$1"
+  case "$base" in
+    fsnotifier|fsnotifier-*|format.sh|inspect.sh|ltedit.sh|remote-dev-server.sh|game-tools.sh|profiler.sh|repair|uninstall|uninstall.*|chrome-sandbox|chrome_crashpad_handler|xdg-*|*.so|*.so.*|*.jar|*.py|*.txt|*.vmoptions|*.properties|*.png|*.svg|*.ico|*.xml|*.json|*.cfg)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+list_package_candidate_bins() {
+  local pkg_name="$1"
+  local new_bins_list="${2:-}"
+  {
+    local candidate
+    while IFS= read -r candidate; do
+      [[ -n "$candidate" ]] || continue
+      if [[ -x "$candidate" && ! -d "$candidate" ]]; then
+        if [[ "$candidate" == /opt/* ]] && is_ignored_opt_subpath "$candidate"; then
+          continue
+        fi
+        if is_helper_bin_name "$(basename "$candidate")"; then
+          continue
+        fi
+        printf '%s\n' "$candidate"
+      fi
+    done < <(dpkg -L "$pkg_name" 2>/dev/null | grep -E '^(/usr(/local)?/bin/[^/]+|/opt/([^/]+/){1,3}[^/]+)$' || true)
+    if [[ -n "$new_bins_list" && -f "$new_bins_list" ]]; then
+      while IFS= read -r candidate; do
+        [[ -n "$candidate" ]] || continue
+        if [[ -x "$candidate" && ! -d "$candidate" ]]; then
+          if [[ "$candidate" == /opt/* ]] && is_ignored_opt_subpath "$candidate"; then
+            continue
+          fi
+          if is_helper_bin_name "$(basename "$candidate")"; then
+            continue
+          fi
+          printf '%s\n' "$candidate"
+        fi
+      done < "$new_bins_list"
+    fi
+  } | sort -u
+}
+
+prompt_fallback_bin() {
+  local alias_name="$1"
+  local pkg_name="$2"
+  local new_bins_list="${3:-}"
+  local -a cands=()
+  local line
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && cands+=("$line")
+  done < <(list_package_candidate_bins "$pkg_name" "$new_bins_list" | head -n 25 || true)
+
+  echo "WARN: Package '${pkg_name}' installed, but could not auto-detect a single GUI binary." >&2
+  if [[ ${#cands[@]} -gt 0 ]]; then
+    echo "Candidate binaries found:" >&2
+    local idx=1
+    for line in "${cands[@]}"; do
+      printf '  %2d) %s\n' "$idx" "$line" >&2
+      idx=$((idx + 1))
+    done
+  else
+    echo "No candidate binaries were found under /usr/bin, /usr/local/bin, or /opt." >&2
+  fi
+
+  if [[ -t 0 ]]; then
+    local pick="" resolved=""
+    read -r -p "Enter candidate number or full path to register (or Enter to skip): " pick
+    if [[ -n "$pick" ]]; then
+      if [[ "$pick" =~ ^[0-9]+$ ]] && (( pick >= 1 && pick <= ${#cands[@]} )); then
+        pick="${cands[$((pick - 1))]}"
+      fi
+      if resolved="$(resolve_bin_path "$pick")"; then
+        printf '%s' "$resolved"
+        return 0
+      fi
+      echo "ERROR: Selected binary '${pick}' was not found or is not executable." >&2
+    fi
+  fi
+
+  echo "Register manually with: sudo /usr/local/sbin/devinfra-app-install.sh register ${alias_name} --bin /path/to/binary" >&2
+  return 1
+}
+
 detect_bin_from_package() {
   local alias_name="$1"
   local pkg_name="$2"
+  local new_desk_list="${3:-}"
+  local new_bins_list="${4:-}"
   local resolved=""
 
   # 1. Exact alias or package binary in PATH
@@ -214,14 +343,24 @@ detect_bin_from_package() {
     return 0
   fi
 
-  # 2. Parse Exec= from .desktop entries shipped by this package
+  # 2. Parse Exec= from .desktop entries shipped by this package or created in postinst
   local desktop_file
   while IFS= read -r desktop_file; do
     if resolved="$(extract_desktop_exec_bin "$desktop_file")"; then
       printf '%s' "$resolved"
       return 0
     fi
-  done < <(dpkg -L "$pkg_name" 2>/dev/null | grep -E '^/usr/share/applications/.*\.desktop$' || true)
+  done < <(dpkg -L "$pkg_name" 2>/dev/null | grep -E '^/(usr(/local)?/share/applications|opt)/.*\.desktop$' || true)
+
+  if [[ -n "$new_desk_list" && -f "$new_desk_list" ]]; then
+    while IFS= read -r desktop_file; do
+      [[ -n "$desktop_file" ]] || continue
+      if resolved="$(extract_desktop_exec_bin "$desktop_file")"; then
+        printf '%s' "$resolved"
+        return 0
+      fi
+    done < "$new_desk_list"
+  fi
 
   # 3. Fallback: first executable installed under /usr/bin or /usr/local/bin
   local bin_candidate
@@ -231,6 +370,66 @@ detect_bin_from_package() {
       return 0
     fi
   done < <(dpkg -L "$pkg_name" 2>/dev/null | grep -E '^/usr(/local)?/bin/[^/]+$' || true)
+
+  # 4. Fallback for /opt packages (depth 1..3, both dpkg -L and postinst-extracted files)
+  local -a opt_bins=()
+  local -a opt_root_bins=()
+  local base
+  while IFS= read -r bin_candidate; do
+    [[ -n "$bin_candidate" ]] || continue
+    if [[ -x "$bin_candidate" && ! -d "$bin_candidate" ]]; then
+      if is_ignored_opt_subpath "$bin_candidate"; then
+        continue
+      fi
+      base="$(basename "$bin_candidate")"
+      if is_helper_bin_name "$base"; then
+        continue
+      fi
+      if [[ "$bin_candidate" == /opt/*/bin/* ]]; then
+        opt_bins+=("$bin_candidate")
+      else
+        opt_root_bins+=("$bin_candidate")
+      fi
+    fi
+  done < <(
+    {
+      dpkg -L "$pkg_name" 2>/dev/null | grep -E '^/opt/([^/]+/){1,3}[^/]+$' || true
+      if [[ -n "$new_bins_list" && -f "$new_bins_list" ]]; then
+        grep -E '^/opt/([^/]+/){1,3}[^/]+$' "$new_bins_list" || true
+      fi
+    } | sort -u
+  )
+
+  local p
+  # 4a. Exact alias/package launcher match in /opt
+  for p in "${opt_bins[@]}" "${opt_root_bins[@]}"; do
+    base="$(basename "$p")"
+    if [[ "$base" == "$alias_name" || "$base" == "${alias_name}.sh" || "$base" == "$pkg_name" || "$base" == "${pkg_name}.sh" ]]; then
+      printf '%s' "$p"
+      return 0
+    fi
+  done
+
+  # 4b. Well-known IDE/GUI launchers under /opt (prefer native binary before .sh)
+  local known
+  for known in studio studio.sh idea idea.sh pycharm pycharm.sh clion clion.sh goland goland.sh webstorm webstorm.sh datagrip datagrip.sh rider rider.sh code dbeaver google-chrome microsoft-edge brave-browser discord telegram-desktop; do
+    for p in "${opt_bins[@]}" "${opt_root_bins[@]}"; do
+      if [[ "$(basename "$p")" == "$known" ]]; then
+        printf '%s' "$p"
+        return 0
+      fi
+    done
+  done
+
+  # 4c. First non-helper executable in /opt/<app>/bin/, then /opt/<app>/
+  if [[ ${#opt_bins[@]} -gt 0 ]]; then
+    printf '%s' "${opt_bins[0]}"
+    return 0
+  fi
+  if [[ ${#opt_root_bins[@]} -gt 0 ]]; then
+    printf '%s' "${opt_root_bins[0]}"
+    return 0
+  fi
 
   return 1
 }
@@ -335,16 +534,30 @@ cmd_apt() {
   fi
 
   load_proxy_env
-  echo "[devinfra-app] Updating APT package lists..."
-  DEBIAN_FRONTEND=noninteractive apt-get update -y
+  apt_update_resilient
 
   local -a apt_flags=(-y)
   if [[ "$no_recommends" -eq 1 ]]; then
     apt_flags+=(--no-install-recommends)
   fi
 
+  SNAP_DIR="$(mktemp -d /tmp/devinfra-app-snap.XXXXXX)"
+  local before_desk="${SNAP_DIR}/desk.before"
+  local after_desk="${SNAP_DIR}/desk.after"
+  local new_desk="${SNAP_DIR}/desk.new"
+  local before_bins="${SNAP_DIR}/bins.before"
+  local after_bins="${SNAP_DIR}/bins.after"
+  local new_bins="${SNAP_DIR}/bins.new"
+  snapshot_desktop_files "$before_desk"
+  snapshot_bin_candidates "$before_bins"
+
   echo "[devinfra-app] Installing APT package '${pkg_name}'..."
   DEBIAN_FRONTEND=noninteractive apt-get install "${apt_flags[@]}" "$pkg_name"
+
+  snapshot_desktop_files "$after_desk"
+  snapshot_bin_candidates "$after_bins"
+  comm -13 "$before_desk" "$after_desk" > "$new_desk" 2>/dev/null || true
+  comm -13 "$before_bins" "$after_bins" > "$new_bins" 2>/dev/null || true
 
   local resolved_bin=""
   if [[ -n "$bin_override" ]]; then
@@ -353,12 +566,10 @@ cmd_apt() {
       exit 1
     fi
   else
-    if ! resolved_bin="$(detect_bin_from_package "$alias_name" "$pkg_name")"; then
-      echo "ERROR: Package '${pkg_name}' installed, but could not auto-detect its GUI binary." >&2
-      echo "Candidate binaries in package:" >&2
-      dpkg -L "$pkg_name" 2>/dev/null | grep -E '^/usr(/local)?/bin/' | head -n 20 >&2 || true
-      echo "Register manually with: sudo devinfra-app-install.sh register ${alias_name} --bin /path/to/binary" >&2
-      exit 1
+    if ! resolved_bin="$(detect_bin_from_package "$alias_name" "$pkg_name" "$new_desk" "$new_bins")"; then
+      if ! resolved_bin="$(prompt_fallback_bin "$alias_name" "$pkg_name" "$new_bins")"; then
+        exit 1
+      fi
     fi
   fi
 
@@ -418,9 +629,11 @@ cmd_deb() {
       exit 2
     fi
     TMP_DIR="$(mktemp -d /tmp/devinfra-app-deb.XXXXXX)"
+    chmod 0755 "$TMP_DIR"
     deb_path="${TMP_DIR}/${alias_name}.deb"
     echo "[devinfra-app] Downloading .deb from ${source_ref}..."
     curl -fL --connect-timeout 20 --max-time 600 -o "$deb_path" "$source_ref"
+    chmod 0644 "$deb_path"
   else
     deb_path="$(realpath -e "$source_ref" 2>/dev/null || true)"
     if [[ -z "$deb_path" || ! -f "$deb_path" ]]; then
@@ -437,9 +650,24 @@ cmd_deb() {
   fi
   validate_pkg_name "$pkg_name"
 
+  SNAP_DIR="$(mktemp -d /tmp/devinfra-app-snap.XXXXXX)"
+  local before_desk="${SNAP_DIR}/desk.before"
+  local after_desk="${SNAP_DIR}/desk.after"
+  local new_desk="${SNAP_DIR}/desk.new"
+  local before_bins="${SNAP_DIR}/bins.before"
+  local after_bins="${SNAP_DIR}/bins.after"
+  local new_bins="${SNAP_DIR}/bins.new"
+  snapshot_desktop_files "$before_desk"
+  snapshot_bin_candidates "$before_bins"
+
   echo "[devinfra-app] Installing .deb package '${pkg_name}' with APT dependency resolution..."
-  DEBIAN_FRONTEND=noninteractive apt-get update -y
+  apt_update_resilient
   DEBIAN_FRONTEND=noninteractive apt-get install -y "$deb_path"
+
+  snapshot_desktop_files "$after_desk"
+  snapshot_bin_candidates "$after_bins"
+  comm -13 "$before_desk" "$after_desk" > "$new_desk" 2>/dev/null || true
+  comm -13 "$before_bins" "$after_bins" > "$new_bins" 2>/dev/null || true
 
   local resolved_bin=""
   if [[ -n "$bin_override" ]]; then
@@ -448,12 +676,10 @@ cmd_deb() {
       exit 1
     fi
   else
-    if ! resolved_bin="$(detect_bin_from_package "$alias_name" "$pkg_name")"; then
-      echo "ERROR: Package '${pkg_name}' installed, but could not auto-detect its GUI binary." >&2
-      echo "Candidate binaries in package:" >&2
-      dpkg -L "$pkg_name" 2>/dev/null | grep -E '^/usr(/local)?/bin/' | head -n 20 >&2 || true
-      echo "Register manually with: sudo devinfra-app-install.sh register ${alias_name} --bin /path/to/binary" >&2
-      exit 1
+    if ! resolved_bin="$(detect_bin_from_package "$alias_name" "$pkg_name" "$new_desk" "$new_bins")"; then
+      if ! resolved_bin="$(prompt_fallback_bin "$alias_name" "$pkg_name" "$new_bins")"; then
+        exit 1
+      fi
     fi
   fi
 
@@ -821,7 +1047,7 @@ cmd_list() {
       break
     fi
   done
-  printf '%-18s %-8s %-7s %-34s %-18s %s\n' "waterfox" "builtin" "$wf_status" "$wf_bin" "builtin" "--no-remote"
+  printf '%-18s %-8s %-7s %-34s %-18s %s\n' "waterfox" "builtin" "$wf_status" "$wf_bin" "builtin" "--new-instance"
 
   local xterm_bin xterm_status
   xterm_bin="$(command -v xterm 2>/dev/null || echo "MISSING")"

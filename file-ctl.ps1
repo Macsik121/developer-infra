@@ -146,8 +146,9 @@ function Invoke-DevScp {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        & $scp.Source @scpArgs | Out-Host
-        return [int]$LASTEXITCODE
+        $argLine = ConvertTo-Win32ArgString -ArgList $scpArgs
+        $proc = Start-Process -FilePath $scp.Source -ArgumentList $argLine -NoNewWindow -Wait -PassThru
+        return [int]$proc.ExitCode
     } finally {
         $ErrorActionPreference = $prevEap
     }

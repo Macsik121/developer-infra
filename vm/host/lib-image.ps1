@@ -105,7 +105,7 @@ function Convert-Qcow2ToVhdx {
 
     if ($qemuWin) {
         Write-Info "Converting qcow2 -> dynamic VHDX using Windows qemu-img.exe..."
-        & $qemuWin.Source convert -f qcow2 -O vhdx -o subformat=dynamic $Qcow2Path $VhdxPath
+        & $qemuWin.Source convert -f qcow2 -O vhdx -o subformat=dynamic $Qcow2Path $VhdxPath | Out-Host
         if ($LASTEXITCODE -ne 0) {
             throw "Windows qemu-img.exe conversion failed (exit=$LASTEXITCODE)."
         }
@@ -134,7 +134,7 @@ function Convert-Qcow2ToVhdx {
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         try {
-            $bashScript | & $wsl.Source -d $distro -- sh -c "tr -d '\r' | bash -s"
+            $bashScript | & $wsl.Source -d $distro -- sh -c "tr -d '\r' | bash -s" | Out-Host
             $wslRc = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $prevEap
@@ -245,8 +245,10 @@ function New-CloudInitSeedIso {
         "__B64_LAN_GUARD_SH__"        = Read-GuestFileBase64 (Join-Path $guestRoot "bin\devinfra-lan-guard.sh")
         "__B64_LAN_GUARD_SERVICE__"   = Read-GuestFileBase64 (Join-Path $guestRoot "systemd\devinfra-lan-guard.service")
         "__B64_LAN_GUARD_HOOK__"      = Read-GuestFileBase64 (Join-Path $guestRoot "systemd\90-devinfra-lan-guard")
-        "__B64_APP_CTL__"             = Read-GuestFileBase64 (Join-Path $guestRoot "bin\app-ctl")
-        "__B64_APP_INSTALL_SH__"      = Read-GuestFileBase64 (Join-Path $guestRoot "bin\devinfra-app-install.sh")
+        "__B64_APP_CTL__"                  = Read-GuestFileBase64 (Join-Path $guestRoot "bin\app-ctl")
+        "__B64_OPEN_URL__"                 = Read-GuestFileBase64 (Join-Path $guestRoot "bin\devinfra-open-url")
+        "__B64_WATERFOX_GUARD_DESKTOP__"   = Read-GuestFileBase64 (Join-Path $guestRoot "desktop\devinfra-waterfox-guard.desktop")
+        "__B64_APP_INSTALL_SH__"           = Read-GuestFileBase64 (Join-Path $guestRoot "bin\devinfra-app-install.sh")
         "__B64_INSTALL_WATERFOX_SH__" = Read-GuestFileBase64 (Join-Path $guestRoot "bin\install-waterfox.sh")
         "__B64_SYNC_EXIT_TZ_SH__"     = Read-GuestFileBase64 (Join-Path $guestRoot "bin\sync-exit-tz.sh")
         "__B64_XPRA_SERVICE__"        = Read-GuestFileBase64 (Join-Path $guestRoot "systemd\xpra@.service")

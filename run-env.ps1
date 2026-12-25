@@ -6,16 +6,20 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("", "init", "up", "down", "status", "shell", "console", "snap", "rollback", "sync-guest", "destroy", "help")]
+    [ValidateSet("", "init", "up", "down", "status", "doctor", "shell", "exec", "console", "snap", "rollback", "sync-guest", "destroy", "help")]
     [string]$Command = "",
 
     [Parameter(Position = 1)]
     [string]$Target = "",
 
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$ExtraArgs = @(),
+
     [switch]$Preflight,
     [switch]$Live,
     [switch]$Force,
-    [switch]$Admin
+    [switch]$Admin,
+    [switch]$NoTty
 )
 
 Set-StrictMode -Version Latest
@@ -36,11 +40,13 @@ Usage:
   .\run-env.ps1 up                    Start VM and wait for KVP IP + SSH readiness
   .\run-env.ps1 down                  Gracefully shut down VM
   .\run-env.ps1 status                Show VM state, IP, memory, and checkpoints
+  .\run-env.ps1 doctor                Run fast host + guest PASS/WARN/FAIL health checks with fix hints
   .\run-env.ps1 shell [-Admin]        Open interactive SSH shell as 'dev' (default, no sudo) or 'vmadmin' (-Admin)
+  .\run-env.ps1 exec [-Admin] <cmd>   Run any Linux CLI/TUI command inside VM from Windows (auto IP/key, login PATH, TTY)
   .\run-env.ps1 console               Attach to Hyper-V COM1 serial console (Ctrl+] to detach)
   .\run-env.ps1 snap [name] [-Live]   Create clean offline checkpoint (default) or live checkpoint
   .\run-env.ps1 rollback <name>       Restore checkpoint, resync clock (chronyc), restart ubuntu-vpn
-  .\run-env.ps1 sync-guest            Sync updated vm/guest scripts & systemd units into running VM (via vmadmin)
+  .\run-env.ps1 sync-guest            Sync updated vm/guest scripts, default browser guard & systemd units into VM
   .\run-env.ps1 destroy [-Force]      Remove Hyper-V VM and VHDX (keeps cached image & keys)
 
 Companion CLIs:
@@ -118,6 +124,9 @@ switch ($Command) {
     "up" {
         Start-DevVm -VmName $VmName
         $ip = Get-DevVmIp -VmName $VmName -TimeoutSec 120
+        if (Test-Path -LiteralPath $Paths.DevKeyPath) {
+            [void](Ensure-DevSshConfig -Paths $Paths)
+        }
         Wait-VmSshReady -Ip $ip -User "dev" -KeyPath $Paths.DevKeyPath -KnownHostsPath $Paths.KnownHostsPath -TimeoutSec 120
         Write-Ok "VM '$VmName' is Running and SSH-ready at $ip."
     }
@@ -146,6 +155,370 @@ switch ($Command) {
         Write-Host "Checkpoints:  $(if ($snaps.Count -gt 0) { $snaps -join ', ' } else { 'none' })"
     }
 
+    "doctor" {
+        $script:docPass = 0
+        $script:docWarn = 0
+        $script:docFail = 0
+
+        $emitCheck = {
+            param([string]$Level, [string]$Name, [string]$Detail, [string]$Hint = "")
+            $color = "White"
+            switch ($Level) {
+                "PASS" { $script:docPass++; $color = "Green" }
+                "WARN" { $script:docWarn++; $color = "Yellow" }
+                "FAIL" { $script:docFail++; $color = "Red" }
+            }
+            Write-Host ("[{0}] {1}: {2}" -f $Level, $Name, $Detail) -ForegroundColor $color
+            if (-not [string]::IsNullOrWhiteSpace($Hint)) {
+                Write-Host ("       Fix: {0}" -f $Hint) -ForegroundColor DarkGray
+            }
+        }
+
+        Write-Host "=== developer-infra v3.0 Doctor (VM: $VmName) ===" -ForegroundColor Cyan
+
+        # 1. Host checks
+        if (Test-InHyperVAdminsGroup) {
+            & $emitCheck "PASS" "host.hyperv-access" "Current user has Hyper-V access (non-Admin CLI ready)"
+        } else {
+            & $emitCheck "FAIL" "host.hyperv-access" "User is not in Hyper-V Administrators (S-1-5-32-578)" ".\run-env.ps1 -Preflight (run once as Administrator, then re-login)"
+        }
+
+        $xpraExe = Find-XpraClient -Config $Config
+        if (-not [string]::IsNullOrWhiteSpace($xpraExe)) {
+            & $emitCheck "PASS" "host.xpra-client" "Found $xpraExe"
+        } else {
+            & $emitCheck "WARN" "host.xpra-client" "Windows Xpra 6.x client not found" "Install Xpra 6.x or set XPRA_CLIENT_PATH in devvm.env"
+        }
+
+        $dataDirSource = if ($Config.ContainsKey("VM_DATA_DIR_SOURCE")) { [string]$Config["VM_DATA_DIR_SOURCE"] } else { "default" }
+        & $emitCheck "PASS" "host.vm-datadir" "Resolved VM_DATA_DIR='$($Paths.DataDir)' (source=$dataDirSource)"
+
+        $keysOk = (Test-Path -LiteralPath $Paths.DevKeyPath) -and (Test-Path -LiteralPath $Paths.AdminKeyPath)
+        if ($keysOk) {
+            [void](Ensure-UsableSshKey -KeyPath $Paths.DevKeyPath)
+            [void](Ensure-UsableSshKey -KeyPath $Paths.AdminKeyPath)
+            & $emitCheck "PASS" "host.ssh-keys" "dev and vmadmin Ed25519 keys present & ACL-verified in $($Paths.KeysDir)"
+        } else {
+            & $emitCheck "FAIL" "host.ssh-keys" "Missing dev or vmadmin SSH key under $($Paths.KeysDir)" ".\run-env.ps1 init"
+        }
+
+        # Detect stale duplicate key directories (root cause of recurring Permission denied publickey)
+        $candDirs = @(
+            "C:\devinfra-vm",
+            (Expand-HostPath "%USERPROFILE%\.devinfra-vm")
+        ) | Select-Object -Unique
+        $activeNorm = $Paths.DataDir.TrimEnd('\', '/')
+        $staleKeyDirs = @()
+        foreach ($cd in $candDirs) {
+            if ($cd.TrimEnd('\', '/') -ieq $activeNorm) { continue }
+            $kDir = Join-Path $cd "keys"
+            $kFile = Join-Path $kDir "${VmName}_dev_ed25519"
+            if (Test-Path -LiteralPath $kFile) {
+                $staleKeyDirs += $kDir
+            }
+        }
+        if ($staleKeyDirs.Count -gt 0) {
+            $rmHint = ($staleKeyDirs | ForEach-Object { "Remove-Item -Recurse -Force '$_'" }) -join "; "
+            & $emitCheck "WARN" "host.key-duplicates" "Stale leftover SSH key folder(s) found outside active VM_DATA_DIR: $($staleKeyDirs -join ', ')" "$rmHint (active keys are in $($Paths.KeysDir))"
+        } else {
+            & $emitCheck "PASS" "host.key-duplicates" "No duplicate/stale SSH key folders detected"
+        }
+
+        $vm = $null
+        try {
+            $vm = Get-VM -Name $VmName -ErrorAction SilentlyContinue
+        } catch {
+            & $emitCheck "FAIL" "host.vm-query" "Could not query Hyper-V VM '$VmName': $($_.Exception.Message)" ".\run-env.ps1 -Preflight"
+        }
+
+        if (-not $vm) {
+            & $emitCheck "FAIL" "host.vm-state" "VM '$VmName' does not exist yet" ".\run-env.ps1 init"
+            Write-Host ""
+            Write-Host ("Doctor summary: PASS={0} WARN={1} FAIL={2}" -f $script:docPass, $script:docWarn, $script:docFail) -ForegroundColor Red
+            exit 1
+        }
+
+        if ($vm.State -ne "Running") {
+            & $emitCheck "WARN" "host.vm-state" "VM '$VmName' is $($vm.State) (guest checks skipped while VM is offline)" ".\run-env.ps1 up"
+            Write-Host ""
+            $sumColor = if ($script:docFail -gt 0) { "Red" } elseif ($script:docWarn -gt 0) { "Yellow" } else { "Green" }
+            Write-Host ("Doctor summary: PASS={0} WARN={1} FAIL={2}" -f $script:docPass, $script:docWarn, $script:docFail) -ForegroundColor $sumColor
+            if ($script:docFail -gt 0) { exit 1 } else { exit 0 }
+        }
+
+        $memMb = [math]::Round($vm.MemoryAssigned / 1MB)
+        $ip = ""
+        try {
+            $ip = Get-DevVmIp -VmName $VmName -TimeoutSec 15
+            & $emitCheck "PASS" "host.vm-state" "Running at $ip (Assigned RAM: ${memMb} MB)"
+        } catch {
+            & $emitCheck "FAIL" "host.vm-ip" "VM is Running but IP could not be resolved via KVP/ARP" ".\run-env.ps1 console (check networkd / hv-kvp-daemon)"
+            Write-Host ""
+            Write-Host ("Doctor summary: PASS={0} WARN={1} FAIL={2}" -f $script:docPass, $script:docWarn, $script:docFail) -ForegroundColor Red
+            exit 1
+        }
+
+        # Check for stale local Xpra clients targeting an outdated VM IP
+        $displayNum = ($Config["XPRA_DISPLAY"] -replace '^:', '')
+        try {
+            $xpraProcs = @(Get-CimInstance Win32_Process -Filter "Name LIKE 'Xpra%.exe'" -ErrorAction SilentlyContinue)
+            $stalePids = @()
+            $activePids = @()
+            foreach ($p in $xpraProcs) {
+                if ($p.CommandLine -and $p.CommandLine.Contains("ssh://dev@") -and $p.CommandLine.Contains("/${displayNum}")) {
+                    if ($p.CommandLine.Contains("ssh://dev@${ip}/${displayNum}")) {
+                        $activePids += [int]$p.ProcessId
+                    } else {
+                        $stalePids += [int]$p.ProcessId
+                    }
+                }
+            }
+            if ($stalePids.Count -gt 0) {
+                & $emitCheck "WARN" "host.xpra-viewer" "Stale Xpra client PID(s) targeting an old VM IP: $($stalePids -join ', ')" ".\app-ctl.ps1 detach; .\app-ctl.ps1 attach"
+            } elseif ($activePids.Count -gt 0) {
+                & $emitCheck "PASS" "host.xpra-viewer" "Active local Xpra client PID(s): $($activePids -join ', ') -> ${ip}:${displayNum}"
+            } else {
+                & $emitCheck "PASS" "host.xpra-viewer" "No local Xpra viewer attached (launch any app via .\app-ctl.ps1)"
+            }
+        } catch {
+            # Best effort WMI check
+        }
+
+        # 2. Guest SSH & privilege boundary check (as unprivileged dev)
+        $devSshRc = Invoke-VmSsh -Ip $ip -User "dev" -KeyPath $Paths.DevKeyPath -KnownHostsPath $Paths.KnownHostsPath -RemoteCommand "true" -Quiet
+        if ($devSshRc -ne 0) {
+            & $emitCheck "FAIL" "guest.ssh-dev" "SSH login as unprivileged user 'dev' failed (exit=$devSshRc)" ".\run-env.ps1 shell -Admin (check sshd / dev_ed25519 / VM_DATA_DIR in devvm.env)"
+        } else {
+            & $emitCheck "PASS" "guest.ssh-dev" "SSH login as unprivileged user 'dev' succeeded"
+            $devSudoRc = Invoke-VmSsh -Ip $ip -User "dev" -KeyPath $Paths.DevKeyPath -KnownHostsPath $Paths.KnownHostsPath -RemoteCommand "sudo -n true" -Quiet
+            if ($devSudoRc -eq 0) {
+                & $emitCheck "FAIL" "guest.priv-boundary" "SECURITY: user 'dev' unexpectedly succeeded with 'sudo -n true'" "Inspect /etc/sudoers.d/ as vmadmin"
+            } elseif ($devSudoRc -eq 255) {
+                & $emitCheck "WARN" "guest.priv-boundary" "SSH transport error (exit=255) while verifying sudo restriction for 'dev'" "Re-run .\run-env.ps1 doctor"
+            } else {
+                & $emitCheck "PASS" "guest.priv-boundary" "Unprivileged user 'dev' has zero sudo privileges (sudo -n true exit=$devSudoRc)"
+            }
+        }
+
+        # 3. Batched guest health probe via vmadmin
+        $pyDoc = @'
+import os, pathlib, re, shutil, subprocess, sys
+
+disp = sys.argv[2]
+
+def emit(level, name, detail, hint=""):
+    print(f"CHECK|{level}|{name}|{detail}|{hint}")
+
+def run(cmd):
+    try:
+        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(cmd, 127, "", "not found")
+
+vm_conf_vals = {}
+vm_conf_path = pathlib.Path("/etc/devinfra/vm.conf")
+if vm_conf_path.is_file():
+    for raw in vm_conf_path.read_text(errors="ignore").splitlines():
+        s = raw.strip()
+        if s and not s.startswith("#") and "=" in s:
+            k, v = s.split("=", 1)
+            vm_conf_vals[k.strip()] = v.strip().strip('"').strip("'")
+
+# 1. DEVINFRA_VM_LAN_GUARD
+lg_out = run(["iptables", "-t", "mangle", "-S", "DEVINFRA_VM_LAN_OUT"])
+lg_in  = run(["iptables", "-t", "mangle", "-S", "DEVINFRA_VM_LAN_IN"])
+if vm_conf_vals.get("VM_BLOCK_HOST_LAN", "1") == "0":
+    emit("WARN", "guest.lan-guard", "DEVINFRA_VM_LAN_GUARD disabled by VM_BLOCK_HOST_LAN=0 in /etc/devinfra/vm.conf", "Set VM_BLOCK_HOST_LAN=1 if LAN isolation is desired")
+elif lg_out.returncode == 0 and lg_in.returncode == 0 and "DROP" in lg_out.stdout:
+    emit("PASS", "guest.lan-guard", "mangle DEVINFRA_VM_LAN_OUT/IN active (RFC1918 LAN blocked)")
+else:
+    emit("FAIL", "guest.lan-guard", "DEVINFRA_VM_LAN_GUARD mangle chains missing or inactive", ".\\run-env.ps1 sync-guest")
+
+# 2. Xpra server & policy
+xpra_env_path = pathlib.Path("/etc/devinfra/xpra.env")
+clip_pol = "unknown"
+spk_pol  = "unknown"
+if xpra_env_path.is_file():
+    for line in xpra_env_path.read_text(errors="ignore").splitlines():
+        s = line.strip()
+        if s.startswith("XPRA_CLIPBOARD_FLAG="):
+            clip_pol = s.split("=", 1)[1]
+        elif s.startswith("XPRA_SPEAKER_FLAG="):
+            spk_pol = s.split("=", 1)[1]
+
+rdir = ""
+try:
+    import pwd
+    rdir = f"/run/user/{pwd.getpwnam('dev').pw_uid}"
+except Exception:
+    rdir = "/run/user/1001"
+
+xpra_unit = run(["runuser", "-u", "dev", "--", "env", f"XDG_RUNTIME_DIR={rdir}",
+                 f"DBUS_SESSION_BUS_ADDRESS=unix:path={rdir}/bus",
+                 "systemctl", "--user", "is-active", f"xpra@{disp}.service"])
+xpra_sock = pathlib.Path(f"/tmp/.X11-unix/X{disp}").is_socket()
+if xpra_unit.returncode == 0 and xpra_sock:
+    cli = run(["runuser", "-u", "dev", "--", "env", f"XDG_RUNTIME_DIR={rdir}",
+               f"DBUS_SESSION_BUS_ADDRESS=unix:path={rdir}/bus",
+               "/usr/local/bin/app-ctl", "clients"])
+    cnt = cli.stdout.strip() if cli.returncode == 0 and cli.stdout.strip().isdigit() else "?"
+    emit("PASS", "guest.xpra", f"xpra@{disp}.service active, socket live, clients={cnt}, policy=({clip_pol}, {spk_pol})")
+elif not shutil.which("xpra"):
+    emit("FAIL", "guest.xpra", "xpra is not installed in guest", "Install xpra via vmadmin or run .\\run-env.ps1 sync-guest")
+else:
+    emit("WARN", "guest.xpra", f"xpra@{disp}.service state={xpra_unit.stdout.strip() or 'inactive'} sock={xpra_sock} (starts on demand when launching an app)", ".\\app-ctl.ps1 waterfox")
+
+# 3. Waterfox default browser + VPN-guard dialog
+missing_browser_bits = []
+if not os.access("/usr/local/bin/devinfra-open-url", os.X_OK):
+    missing_browser_bits.append("devinfra-open-url")
+if not shutil.which("xdg-open"):
+    missing_browser_bits.append("xdg-utils")
+if not shutil.which("zenity"):
+    missing_browser_bits.append("zenity")
+if not pathlib.Path("/usr/share/applications/devinfra-waterfox-guard.desktop").is_file():
+    missing_browser_bits.append("desktop-entry")
+mime_ok = False
+for mp in ("/etc/xdg/mimeapps.list", "/home/dev/.config/mimeapps.list"):
+    p = pathlib.Path(mp)
+    if p.is_file() and "devinfra-waterfox-guard.desktop" in p.read_text(errors="ignore"):
+        mime_ok = True
+        break
+if not mime_ok:
+    missing_browser_bits.append("mimeapps.list")
+if os.path.realpath("/usr/bin/x-www-browser") != "/usr/local/bin/devinfra-open-url":
+    missing_browser_bits.append("x-www-browser-alternative")
+if not missing_browser_bits:
+    emit("PASS", "guest.default-browser", "Waterfox VPN-guard registered (devinfra-open-url + xdg-open + zenity + mimeapps + x-www-browser)")
+else:
+    emit("WARN", "guest.default-browser", "Missing/misconfigured components: " + ", ".join(missing_browser_bits), ".\\run-env.ps1 sync-guest")
+
+# 4. Clock sync (chronyc)
+chr_res = run(["chronyc", "tracking"])
+if chr_res.returncode == 0:
+    m = re.search(r"System time\s*:\s*([0-9.]+)\s+seconds\s+(fast|slow)", chr_res.stdout)
+    if m:
+        offset = float(m.group(1))
+        direction = m.group(2)
+        if offset >= 5.0:
+            emit("WARN", "guest.clock", f"Clock drift {offset:.3f}s {direction} (can break TLS/VPN after host sleep)", ".\\run-env.ps1 shell -Admin -> sudo chronyc -a makestep")
+        else:
+            emit("PASS", "guest.clock", f"chrony synced (offset {offset:.4f}s {direction})")
+    else:
+        emit("PASS", "guest.clock", "chronyd active")
+else:
+    emit("WARN", "guest.clock", "chronyc tracking unavailable", "sudo systemctl enable --now chrony")
+
+# 5. Root disk space & zram
+st = os.statvfs("/")
+total_gb = (st.f_blocks * st.f_frsize) / (1024 ** 3)
+avail_gb = (st.f_bavail * st.f_frsize) / (1024 ** 3)
+used_pct = int(round((1.0 - (st.f_bfree / max(st.f_blocks, 1))) * 100))
+if used_pct >= 92:
+    emit("FAIL", "guest.disk", f"Root / critically full: {used_pct}% used ({avail_gb:.1f} GB free of {total_gb:.1f} GB)", "Clean /home/dev/Downloads or apt cache (sudo apt-get clean)")
+elif used_pct >= 80:
+    emit("WARN", "guest.disk", f"Root / high usage: {used_pct}% used ({avail_gb:.1f} GB free of {total_gb:.1f} GB)", "Free disk space or expand VHDX")
+else:
+    emit("PASS", "guest.disk", f"Root / healthy: {used_pct}% used ({avail_gb:.1f} GB free of {total_gb:.1f} GB)")
+
+# 6. ubuntu-vpn (forward-compatible: host-vpn or devinfra-vpn)
+vpn_ctl_path = shutil.which("vpn-ctl") or next(
+    (p for p in ("/usr/local/bin/vpn-ctl", "/usr/local/sbin/vpn-ctl") if os.access(p, os.X_OK)),
+    None,
+)
+active_svc = ""
+for unit in ("host-vpn.service", "devinfra-vpn.service", "devinfra-vpn.target", "sing-box.service"):
+    if run(["systemctl", "is-active", "--quiet", unit]).returncode == 0:
+        active_svc = unit
+        break
+tun_iface = ""
+ip_res = run(["ip", "-o", "link", "show"])
+for line in ip_res.stdout.splitlines():
+    parts = line.split(": ")
+    if len(parts) >= 2:
+        iface = parts[1].split("@")[0]
+        if re.match(r"^(sing-tun|tun[0-9]+|utun[0-9]+|wg[0-9]+)$", iface):
+            tun_iface = iface
+            break
+vpn_mode = ""
+for mf in ("/run/host-vpn/mode", "/run/devinfra-vpn/mode"):
+    p = pathlib.Path(mf)
+    if p.is_file():
+        vpn_mode = p.read_text(errors="ignore").strip()
+        break
+
+if not vpn_ctl_path and not active_svc:
+    emit("WARN", "guest.ubuntu-vpn", "ubuntu-vpn not installed yet", ".\\vpn-ctl.ps1 setup")
+elif vpn_mode == "direct":
+    emit("WARN", "guest.ubuntu-vpn", f"ubuntu-vpn is in DIRECT mode (bypass active; svc={active_svc or 'none'})", ".\\vpn-ctl.ps1 strict")
+elif tun_iface:
+    emit("PASS", "guest.ubuntu-vpn", f"Tunnel active (iface={tun_iface}, svc={active_svc or 'ok'}, mode={vpn_mode or 'strict'})")
+else:
+    emit("FAIL", "guest.ubuntu-vpn", f"vpn-ctl installed, but no active TUN interface (svc={active_svc or 'inactive'})", ".\\vpn-ctl.ps1 restart (or .\\vpn-ctl.ps1 status)")
+
+# 7. Required v3.0 guest scripts
+expected_bins = [
+    "/usr/local/bin/app-ctl",
+    "/usr/local/bin/devinfra-open-url",
+    "/usr/local/sbin/devinfra-app-install.sh",
+    "/usr/local/sbin/devinfra-lan-guard.sh",
+    "/usr/local/sbin/install-waterfox.sh",
+    "/usr/local/sbin/sync-exit-tz.sh",
+]
+missing_bins = [b for b in expected_bins if not os.access(b, os.X_OK)]
+if not missing_bins:
+    emit("PASS", "guest.scripts", f"All {len(expected_bins)} v3.0 guest scripts present and executable")
+else:
+    emit("WARN", "guest.scripts", "Missing/non-exec guest scripts: " + ", ".join(missing_bins), ".\\run-env.ps1 sync-guest")
+'@
+        $pyDocB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($pyDoc.Replace("`r`n", "`n")))
+        $ssh = (Get-Command ssh.exe).Source
+        $sshArgs = @(Get-SshBaseArgs -KeyPath $Paths.AdminKeyPath -KnownHostsPath $Paths.KnownHostsPath) + @(
+            "vmadmin@${ip}",
+            "sudo python3 -c 'import base64,sys; exec(base64.b64decode(sys.argv[1]))' '$pyDocB64' '$displayNum'"
+        )
+        $prevEap = $ErrorActionPreference
+        $prevOutEnc = $null
+        $ErrorActionPreference = "Continue"
+        try {
+            try {
+                $prevOutEnc = [Console]::OutputEncoding
+                [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+            } catch {
+                $prevOutEnc = $null
+            }
+            $docOut = @(& $ssh @sshArgs 2>&1)
+            $docRc = $LASTEXITCODE
+        } finally {
+            if ($null -ne $prevOutEnc) {
+                try { [Console]::OutputEncoding = $prevOutEnc } catch {}
+            }
+            $ErrorActionPreference = $prevEap
+        }
+
+        if ($docRc -ne 0) {
+            & $emitCheck "FAIL" "guest.ssh-probe" "Guest doctor probe failed via vmadmin SSH (exit=$docRc)" ".\run-env.ps1 shell -Admin"
+        } else {
+            foreach ($rawLine in $docOut) {
+                $line = [string]$rawLine
+                if ($line -like "CHECK|*") {
+                    $parts = $line.Split([char[]]@('|'), 5)
+                    if ($parts.Count -ge 4) {
+                        $hintVal = if ($parts.Count -ge 5) { $parts[4] } else { "" }
+                        & $emitCheck $parts[1] $parts[2] $parts[3] $hintVal
+                    }
+                }
+            }
+        }
+
+        Write-Host ""
+        $sumColor = if ($script:docFail -gt 0) { "Red" } elseif ($script:docWarn -gt 0) { "Yellow" } else { "Green" }
+        Write-Host ("Doctor summary: PASS={0} WARN={1} FAIL={2}" -f $script:docPass, $script:docWarn, $script:docFail) -ForegroundColor $sumColor
+        if ($script:docFail -gt 0) {
+            exit 1
+        }
+    }
+
     "shell" {
         Assert-HyperVAccess
         Start-DevVm -VmName $VmName
@@ -153,8 +526,52 @@ switch ($Command) {
         $sshUser = if ($Admin) { "vmadmin" } else { "dev" }
         $sshKey  = if ($Admin) { $Paths.AdminKeyPath } else { $Paths.DevKeyPath }
         Write-Info "Connecting to interactive shell ${sshUser}@${ip}..."
-        $rc = Invoke-VmSsh -Ip $ip -User $sshUser -KeyPath $sshKey -KnownHostsPath $Paths.KnownHostsPath -Interactive
-        exit $rc
+        Invoke-VmSshInteractive -Ip $ip -User $sshUser -KeyPath $sshKey -KnownHostsPath $Paths.KnownHostsPath
+        exit ([int]$LASTEXITCODE)
+    }
+
+    "exec" {
+        if ([string]::IsNullOrWhiteSpace($Target)) {
+            throw "Specify a command to run inside VM: .\run-env.ps1 exec agy   or   .\run-env.ps1 exec `"cd ~/proj && agy`""
+        }
+        Assert-HyperVAccess
+        Start-DevVm -VmName $VmName
+        $ip = Get-DevVmIp -VmName $VmName -TimeoutSec 90
+        $sshUser = if ($Admin) { "vmadmin" } else { "dev" }
+        $sshKey  = if ($Admin) { $Paths.AdminKeyPath } else { $Paths.DevKeyPath }
+
+        if ($ExtraArgs -and $ExtraArgs.Count -gt 0) {
+            $allTokens = @($Target) + @($ExtraArgs)
+            $escapedTokens = @($allTokens | ForEach-Object {
+                "'" + ([string]$_).Replace("'", "'`"'`"'") + "'"
+            })
+            $cmdText = $escapedTokens -join " "
+        } else {
+            $cmdText = $Target
+        }
+
+        $pyExec = @'
+import base64, os, sys
+cmd = base64.b64decode(sys.argv[1]).decode("utf-8")
+disp = sys.argv[2]
+if disp:
+    os.environ["DISPLAY"] = disp
+    os.environ["BROWSER"] = "/usr/local/bin/devinfra-open-url"
+os.execvp("/bin/bash", ["bash", "-lc", cmd])
+'@
+        $pyExecB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($pyExec.Replace("`r`n", "`n")))
+        $cmdB64    = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($cmdText))
+        $dispArg   = if ($Admin) { "" } else { ":" + ($Config["XPRA_DISPLAY"] -replace '^:', '') }
+        $remoteCmd = "python3 -c 'import base64,sys; exec(base64.b64decode(sys.argv[1]))' '$pyExecB64' '$cmdB64' '$dispArg'"
+
+        $useTty = -not $NoTty
+        if ($useTty) {
+            Invoke-VmSshInteractive -Ip $ip -User $sshUser -KeyPath $sshKey -KnownHostsPath $Paths.KnownHostsPath -RemoteCommand $remoteCmd
+            exit ([int]$LASTEXITCODE)
+        } else {
+            $rc = Invoke-VmSsh -Ip $ip -User $sshUser -KeyPath $sshKey -KnownHostsPath $Paths.KnownHostsPath -RemoteCommand $remoteCmd
+            exit $rc
+        }
     }
 
     "console" {
@@ -186,16 +603,18 @@ switch ($Command) {
 
         $guestRoot = Join-Path $RepoRoot "vm\guest"
         $syncManifest = @(
-            @{ src = "bin\devinfra-lan-guard.sh";         dst = "/usr/local/sbin/devinfra-lan-guard.sh";                   mode = "0755" }
-            @{ src = "bin\app-ctl";                       dst = "/usr/local/bin/app-ctl";                                  mode = "0755" }
-            @{ src = "bin\devinfra-app-install.sh";       dst = "/usr/local/sbin/devinfra-app-install.sh";                 mode = "0755" }
-            @{ src = "bin\install-waterfox.sh";           dst = "/usr/local/sbin/install-waterfox.sh";                     mode = "0755" }
-            @{ src = "bin\sync-exit-tz.sh";               dst = "/usr/local/sbin/sync-exit-tz.sh";                         mode = "0755" }
-            @{ src = "systemd\devinfra-lan-guard.service";dst = "/etc/systemd/system/devinfra-lan-guard.service";          mode = "0644" }
-            @{ src = "systemd\90-devinfra-lan-guard";     dst = "/etc/networkd-dispatcher/routable.d/90-devinfra-lan-guard"; mode = "0755" }
-            @{ src = "systemd\xpra@.service";             dst = "/etc/systemd/user/xpra@.service";                         mode = "0644" }
-            @{ src = "waterfox\policies.balanced.json";   dst = "/etc/devinfra/waterfox/policies.balanced.json";           mode = "0644" }
-            @{ src = "waterfox\policies.strict-rfp.json"; dst = "/etc/devinfra/waterfox/policies.strict-rfp.json";         mode = "0644" }
+            @{ src = "bin\devinfra-lan-guard.sh";             dst = "/usr/local/sbin/devinfra-lan-guard.sh";                       mode = "0755" }
+            @{ src = "bin\app-ctl";                           dst = "/usr/local/bin/app-ctl";                                      mode = "0755" }
+            @{ src = "bin\devinfra-open-url";                 dst = "/usr/local/bin/devinfra-open-url";                            mode = "0755" }
+            @{ src = "desktop\devinfra-waterfox-guard.desktop"; dst = "/usr/share/applications/devinfra-waterfox-guard.desktop";   mode = "0644" }
+            @{ src = "bin\devinfra-app-install.sh";           dst = "/usr/local/sbin/devinfra-app-install.sh";                     mode = "0755" }
+            @{ src = "bin\install-waterfox.sh";               dst = "/usr/local/sbin/install-waterfox.sh";                         mode = "0755" }
+            @{ src = "bin\sync-exit-tz.sh";                   dst = "/usr/local/sbin/sync-exit-tz.sh";                             mode = "0755" }
+            @{ src = "systemd\devinfra-lan-guard.service";    dst = "/etc/systemd/system/devinfra-lan-guard.service";              mode = "0644" }
+            @{ src = "systemd\90-devinfra-lan-guard";         dst = "/etc/networkd-dispatcher/routable.d/90-devinfra-lan-guard";   mode = "0755" }
+            @{ src = "systemd\xpra@.service";                 dst = "/etc/systemd/user/xpra@.service";                             mode = "0644" }
+            @{ src = "waterfox\policies.balanced.json";       dst = "/etc/devinfra/waterfox/policies.balanced.json";               mode = "0644" }
+            @{ src = "waterfox\policies.strict-rfp.json";     dst = "/etc/devinfra/waterfox/policies.strict-rfp.json";             mode = "0644" }
         )
 
         $payloadItems = @()
@@ -210,7 +629,7 @@ switch ($Command) {
         $payloadJson = ($payloadItems | ConvertTo-Json -Compress -Depth 4)
 
         $pySync = @'
-import base64, json, os, pathlib, pwd, subprocess, sys
+import base64, json, os, pathlib, pwd, shutil, subprocess, sys
 
 items = json.loads(sys.stdin.read())
 for it in items:
@@ -263,14 +682,17 @@ subprocess.run(
 subprocess.run(["systemctl", "daemon-reload"], check=False)
 subprocess.run(["/usr/local/sbin/devinfra-lan-guard.sh", "apply"], check=True)
 wf_preset = "balanced"
+bootstrap_proxy = ""
 vm_conf = pathlib.Path("/etc/devinfra/vm.conf")
 if vm_conf.is_file():
     for raw in vm_conf.read_text(errors="ignore").splitlines():
-        if raw.strip().startswith("WATERFOX_PRIVACY_PRESET="):
-            cand = raw.split("=", 1)[1].strip().strip('"').strip("'")
+        s = raw.strip()
+        if s.startswith("WATERFOX_PRIVACY_PRESET="):
+            cand = s.split("=", 1)[1].strip().strip('"').strip("'")
             if cand in ("balanced", "strict-rfp"):
                 wf_preset = cand
-            break
+        elif s.startswith("VM_BOOTSTRAP_PROXY="):
+            bootstrap_proxy = s.split("=", 1)[1].strip().strip('"').strip("'")
 if pathlib.Path("/usr/local/sbin/install-waterfox.sh").is_file():
     subprocess.run(["/usr/local/sbin/install-waterfox.sh", "--apply-policy", wf_preset], check=False)
 try:
@@ -295,8 +717,106 @@ try:
             os.chown(p_kr, dev_uid, dev_gid)
             os.chmod(p_kr, 0o600)
         print(f"CREATED {kr_file} (unlocked headless dev keyring)")
+
+    # Configure Waterfox VPN-guard as default browser (xdg-open, mimeapps.list, x-www-browser)
+    browser_mimes = [
+        ("x-scheme-handler/http", "devinfra-waterfox-guard.desktop"),
+        ("x-scheme-handler/https", "devinfra-waterfox-guard.desktop"),
+        ("text/html", "devinfra-waterfox-guard.desktop"),
+        ("application/xhtml+xml", "devinfra-waterfox-guard.desktop"),
+    ]
+    browser_keys = {k for k, _ in browser_mimes}
+
+    def merge_mimeapps(existing_text):
+        lines = existing_text.splitlines()
+        out = []
+        in_default = False
+        saw_default = False
+        inserted = False
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                if in_default and not inserted:
+                    for k, v in browser_mimes:
+                        out.append(f"{k}={v}")
+                    inserted = True
+                in_default = (stripped == "[Default Applications]")
+                if in_default:
+                    saw_default = True
+                out.append(line)
+                continue
+            if in_default and "=" in stripped:
+                key = stripped.split("=", 1)[0].strip()
+                if key in browser_keys:
+                    continue
+            out.append(line)
+        if not saw_default:
+            if out and out[-1].strip():
+                out.append("")
+            out.append("[Default Applications]")
+            for k, v in browser_mimes:
+                out.append(f"{k}={v}")
+        elif in_default and not inserted:
+            for k, v in browser_mimes:
+                out.append(f"{k}={v}")
+        return "\n".join(out) + "\n"
+
+    sys_mime = pathlib.Path("/etc/xdg/mimeapps.list")
+    sys_mime.parent.mkdir(parents=True, exist_ok=True)
+    sys_mime.write_text(merge_mimeapps(sys_mime.read_text(errors="ignore") if sys_mime.is_file() else ""))
+    os.chown(sys_mime, 0, 0)
+    os.chmod(sys_mime, 0o644)
+
+    dev_mime = pathlib.Path("/home/dev/.config/mimeapps.list")
+    dev_mime.parent.mkdir(parents=True, exist_ok=True)
+    dev_mime.write_text(merge_mimeapps(dev_mime.read_text(errors="ignore") if dev_mime.is_file() else ""))
+    os.chown(dev_mime, dev_uid, dev_gid)
+    os.chmod(dev_mime, 0o644)
+
+    if shutil.which("update-alternatives"):
+        for alt_name in ("x-www-browser", "gnome-www-browser"):
+            subprocess.run(
+                ["update-alternatives", "--install", f"/usr/bin/{alt_name}", alt_name, "/usr/local/bin/devinfra-open-url", "200"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            subprocess.run(
+                ["update-alternatives", "--set", alt_name, "/usr/local/bin/devinfra-open-url"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+
+    need_pkgs = []
+    if not shutil.which("xdg-open"):
+        need_pkgs.append("xdg-utils")
+    if not shutil.which("zenity"):
+        need_pkgs.append("zenity")
+    if need_pkgs:
+        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+        if bootstrap_proxy:
+            env["http_proxy"] = bootstrap_proxy
+            env["https_proxy"] = bootstrap_proxy
+        subprocess.run(
+            ["apt-get", "update", "-y", "-o", "Acquire::Retries=1", "-o", "Acquire::http::Timeout=15", "-o", "Acquire::https::Timeout=15"],
+            env=env, check=False,
+        )
+        inst_res = subprocess.run(
+            ["apt-get", "install", "-y", "--no-install-recommends"] + need_pkgs,
+            env=env, check=False,
+        )
+        if inst_res.returncode == 0:
+            print("INSTALLED_DEFAULT_BROWSER_DEPS " + " ".join(need_pkgs))
+        else:
+            print(
+                "WARN: failed to install default browser deps ("
+                + " ".join(need_pkgs)
+                + f", exit={inst_res.returncode}). Install manually via vmadmin after VPN is up."
+            )
+
+    if shutil.which("update-desktop-database"):
+        subprocess.run(["update-desktop-database", "/usr/share/applications"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    print("CONFIGURED_DEFAULT_BROWSER /usr/local/bin/devinfra-open-url")
+
     rdir = f"/run/user/{dev_uid}"
-    if os.path.isdir(rdir):
+    if os.path.isdir(rdir) and shutil.which("runuser"):
         subprocess.run(
             ["runuser", "-u", "dev", "--", "env", f"XDG_RUNTIME_DIR={rdir}",
              f"DBUS_SESSION_BUS_ADDRESS=unix:path={rdir}/bus",
@@ -322,7 +842,11 @@ print("SYNC_GUEST_OK")
         if ($rc -ne 0) {
             throw "sync-guest failed (exit=$rc)."
         }
-        Write-Ok "Guest scripts, LAN guard, and systemd units synced cleanly. Restart xpra@100.service or reboot VM to apply updated Xpra unit."
+        if (Test-Path -LiteralPath $Paths.DevKeyPath) {
+            [void](Ensure-DevSshConfig -Paths $Paths)
+        }
+        Write-Ok "Guest scripts, LAN guard, default browser guard, and systemd units synced cleanly."
+        Write-Info "Note: If Waterfox was already open before this sync, run '.\app-ctl.ps1 restart waterfox' once so external links open cleanly in new tabs."
     }
 
     "destroy" {

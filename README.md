@@ -3,9 +3,13 @@
 > **Аппаратно-изолированная рабочая среда Linux на Windows 11 Pro**, которая живёт в терминале, почти не тратит память в простое и открывает нужные Linux-приложения в отдельных окнах прямо на рабочем столе Windows — с принудительным VPN-туннелем, блокировкой домашней сети и разделением прав.
 
 - **Архитектурные документы и журнал решений:**
+  - [`docs/PROJECT-PASSPORT.md`](./docs/PROJECT-PASSPORT.md) — паспорт проекта, границы ядра (`L0–L3`) и внешних стеков (`L4–L5`), модель угроз и матрица зрелости
   - [`docs/ADR-001-hyperv-vm-first.md`](./docs/ADR-001-hyperv-vm-first.md) — журнал архитектурных решений (`D1–D26`)
-  - [`docs/SPEC-v3-vm-first.md`](./docs/SPEC-v3-vm-first.md) — спецификация, модель угроз, сетевой контракт и матрица верификации `V2`/`V3`
-  - [`docs/TROUBLESHOOTING-AND-CHANGELOG.md`](./docs/TROUBLESHOOTING-AND-CHANGELOG.md) — исторический журнал всех выявленных багов (`V3`), их первопричин, фиксов и готовых команд восстановления
+  - [`docs/SPEC-v3-vm-first.md`](./docs/SPEC-v3-vm-first.md) — спецификация, сетевой контракт и матрица верификации `V2`/`V3`
+  - [`docs/TROUBLESHOOTING-AND-CHANGELOG.md`](./docs/TROUBLESHOOTING-AND-CHANGELOG.md) — журнал реальных инцидентов (`V3`), их первопричин, фиксов и команд восстановления
+  - [`docs/NESTED-VIRTUALIZATION-KVM.md`](./docs/NESTED-VIRTUALIZATION-KVM.md) — вложенная виртуализация (Hyper-V → Linux KVM): ограничения, безопасность и план внедрения
+  - [`docs/ANDROID-STUDIO-GUIDE.md`](./docs/ANDROID-STUDIO-GUIDE.md) — установка Android Studio (`.tar.gz`), настройка Android Emulator (AVD/KVM) и отладка в изолированной VM
+  - [`archive/`](./archive/README.md) — архив устаревшей Docker/noVNC/WSLg-архитектуры (v1/v2, read-only)
 
 ---
 
@@ -97,8 +101,8 @@ flowchart TB
 ```text
 developer-infra/
 ├── devvm.env.example              # Несекретный шаблон конфигурации VM
-├── run-env.ps1                    # Жизненный цикл VM (Preflight, init, up, down, shell, console, snap, rollback, destroy)
-├── app-ctl.ps1                    # Бесшовные GUI-окна Xpra (waterfox, terminal, apps, run, list, stop)
+├── run-env.ps1                    # Жизненный цикл VM (Preflight, init, up, down, status, doctor, shell, exec, console, snap, rollback, sync-guest, destroy)
+├── app-ctl.ps1                    # Бесшовные GUI-окна Xpra (waterfox, terminal, apps, run, restart, logs, fix-clipboard, policy, attach, detach, stop)
 ├── file-ctl.ps1                   # Интерактивный перенос файлов и папок Windows <-> VM (ASCII-стейджинг, без граблей scp)
 ├── vpn-ctl.ps1                    # Управление ubuntu-vpn и часовым поясом внутри VM (через vmadmin)
 ├── diag-env.ps1                   # Сборщик диагностики хоста и VM с авторедактированием секретов
@@ -111,14 +115,17 @@ developer-infra/
 │       ├── cloud-init/            # user-data.tmpl, meta-data.tmpl (ноль секретов)
 │       ├── bin/
 │       │   ├── app-ctl            # Контроллер GUI-приложений и каталога apps.d (:100, от dev)
-│       │   ├── devinfra-app-install.sh  # Установщик/регистратор GUI-приложений (apt/deb/register/wizard)
+│       │   ├── devinfra-open-url  # Браузер по умолчанию (Waterfox) с read-only проверкой VPN и диалогом подтверждения
+│       │   ├── devinfra-app-install.sh  # Установщик/регистратор GUI-приложений (apt/deb/script/register/wizard)
 │       │   ├── devinfra-lan-guard.sh    # Динамический файрвол mangle (блокировка RFC1918 LAN)
 │       │   ├── install-waterfox.sh      # Установщик Waterfox (OBS xUbuntu_24.04 + GPG/SHA + policies.json)
 │       │   └── sync-exit-tz.sh          # Синхронизация часового пояса по выходной VPN-ноде
+│       ├── desktop/               # devinfra-waterfox-guard.desktop (MIME-ассоциация http/https/html)
 │       ├── systemd/               # xpra@.service, devinfra-lan-guard.service, networkd-dispatcher hook
 │       └── waterfox/              # policies.balanced.json, policies.strict-rfp.json
-├── docs/                          # ADR-001 и полная спецификация SPEC-v3
-└── tests/test_vm_infra.py         # Набор статических и контрактных автотестов V2
+├── docs/                          # PROJECT-PASSPORT, ADR-001, SPEC-v3, TROUBLESHOOTING, NESTED-VIRTUALIZATION-KVM, ANDROID-STUDIO-GUIDE
+├── tests/test_vm_infra.py         # Набор статических, контрактных и функциональных автотестов
+└── archive/                       # Архив устаревших Docker v1/v2 конфигов (read-only, не входит в релизный zip)
 ```
 
 ---
@@ -161,16 +168,15 @@ Copy-Item devvm.env.example devvm.env
 .\run-env.ps1 up                  # Запустить VM и дождаться готовности SSH (IP определяется автоматически через KVP)
 .\run-env.ps1 down                # Корректно выключить VM
 .\run-env.ps1 status              # Показать статус VM, текущий IP, выделенную RAM и список чекпоинтов
+.\run-env.ps1 doctor              # Быстрая проверка здоровья хоста и VM ([PASS]/[WARN]/[FAIL] + команды починки)
 .\run-env.ps1 shell               # Открыть bash-терминал внутри VM как непривилегированный 'dev' (без sudo)
 .\run-env.ps1 shell -Admin        # Открыть bash-терминал как 'vmadmin' (для установки пакетов и системных задач)
+.\run-env.ps1 exec agy            # Запустить любую CLI/TUI-команду внутри VM прямо с хоста (автоподбор IP и ключа, login PATH, TTY)
+.\run-env.ps1 exec -Admin "sudo vpn-ctl status"  # Выполнить разовую админ-команду от vmadmin
 .\run-env.ps1 console             # Аварийная COM1-консоль (выход: Ctrl+])
 ```
 
-*(Если нужно подключиться к `vmadmin` напрямую без `run-env.ps1`:)*
-```powershell
-$ip = (Get-VMNetworkAdapter -VMName devinfra-lite).IPAddresses | Where-Object { $_ -match '^\d+\.' } | Select-Object -First 1
-ssh -i C:\devinfra-vm\keys\devinfra-lite_vmadmin_ed25519 "vmadmin@$ip"
-```
+*(Все скрипты автоматически определяют активную папку ключей `VM_DATA_DIR` напрямую по живому VHDX в Hyper-V, проверяют NTFS ACL ключей и безопасны для кириллических профилей Windows — писать ручной `ssh -i ...` больше не нужно.)*
 
 ---
 
@@ -200,9 +206,10 @@ ssh -i C:\devinfra-vm\keys\devinfra-lite_vmadmin_ed25519 "vmadmin@$ip"
 # и сам переподключается при смене IP/флагов. Все окна держатся на рабочем столе
 # Windows одновременно, даже если вы закроете терминал PowerShell.
 
-# Вернуть все открытые в VM окна на экран / свернуть локальный клиент Xpra:
+# Вернуть все открытые в VM окна на экран / свернуть локальный клиент Xpra / сбросить залипший буфер обмена:
 .\app-ctl.ps1 attach
 .\app-ctl.ps1 detach
+.\app-ctl.ps1 fix-clipboard
 
 # Для отладки Xpra с выводом логов прямо в терминал:
 .\app-ctl.ps1 attach -Foreground
@@ -222,6 +229,8 @@ ssh -i C:\devinfra-vm\keys\devinfra-lite_vmadmin_ed25519 "vmadmin@$ip"
 .\app-ctl.ps1 stop telegram
 .\app-ctl.ps1 stop-all
 ```
+
+**Браузер по умолчанию (`Waterfox` + VPN-guard диалог):** все внешние ссылки, открываемые приложениями внутри VM (`xdg-open`, `x-www-browser`, `$BROWSER` — например, из Android Studio, VS Code или CLI), автоматически перехватываются скриптом `/usr/local/bin/devinfra-open-url`. Перед открытием ссылки в Waterfox он выполняет read-only проверку VPN-туннеля (без `sudo`), показывает диалог `zenity` с URL, статусом VPN и командами полной проверки (`vpn-ctl.ps1 status` на Windows / `sudo vpn-ctl status` под `vmadmin` в `workstation`), и после вашего подтверждения открывает URL новой вкладкой в профиле Waterfox `default`. Чтобы активировать эту функцию на уже существующей VM, достаточно выполнить `.\run-env.ps1 sync-guest`.
 
 ---
 
@@ -307,8 +316,11 @@ sudo /usr/local/sbin/devinfra-app-install.sh remove telegram --purge
 ### Чекпоинты, обновление скриптов в живой VM, откат и диагностика
 
 ```powershell
-# Накатить обновлённые скрипты и systemd-юниты из vm/guest/ в уже работающую VM одной командой
+# Накатить обновлённые скрипты, браузер по умолчанию и systemd-юниты из vm/guest/ в уже работающую VM одной командой
 .\run-env.ps1 sync-guest
+
+# Быстрый светофор [PASS]/[WARN]/[FAIL] по хосту и гостю (Hyper-V, Xpra, LAN Guard, default browser, часы, диск, VPN)
+.\run-env.ps1 doctor
 
 # Снять чистый офлайн-чекпоинт (VM корректно выключается -> снимок -> можно запускать снова)
 .\run-env.ps1 snap before-experiment
@@ -316,7 +328,7 @@ sudo /usr/local/sbin/devinfra-app-install.sh remove telegram --purge
 # Откатить VM на любой сохранённый чекпоинт (автоматически синхронизирует время chronyc и перезапустит VPN)
 .\run-env.ps1 rollback ready-stage1
 
-# Собрать полную диагностику хоста и VM (секреты и ключи вырезаются автоматически)
+# Собрать полную диагностику хоста и VM в файл (секреты и ключи вырезаются автоматически)
 .\diag-env.ps1
 
 # Полное удаление VM и диска (сохраняет скачанный образ Ubuntu и ключи)

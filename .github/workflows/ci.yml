@@ -33,6 +33,7 @@ jobs:
           for f in \
             vm/guest/bin/devinfra-lan-guard.sh \
             vm/guest/bin/app-ctl \
+            vm/guest/bin/devinfra-open-url \
             vm/guest/bin/devinfra-app-install.sh \
             vm/guest/bin/install-waterfox.sh \
             vm/guest/bin/sync-exit-tz.sh \

@@ -361,10 +361,45 @@ cmd_launch() {
     already_running=1
   fi
 
-  # Waterfox locks its profile directory with --no-remote; never spawn a duplicate on the same profile.
+  # Waterfox locks its profile directory: never spawn a duplicate process on the same profile.
+  # If a URL was requested while already running, open it as a new tab in the active profile window.
   if [[ "$app" == "waterfox" && "$already_running" -eq 1 ]]; then
     local existing_pid
     existing_pid="$(awk -F= '$1=="PID" {print $2; exit}' "$meta_file" 2>/dev/null || true)"
+    if [[ -n "$url" ]]; then
+      local wf_bin_running
+      wf_bin_running="$(resolve_waterfox_bin || true)"
+      if [[ -z "$wf_bin_running" ]]; then
+        echo "ERROR: Waterfox binary not found. Run via vmadmin: sudo /usr/local/sbin/install-waterfox.sh" >&2
+        return 1
+      fi
+      local -a tab_cmd=(
+        env
+        "DISPLAY=${DISPLAY_TARGET}"
+        "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR}"
+        "DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS}"
+        "XDG_SESSION_TYPE=x11"
+        "MOZ_ENABLE_WAYLAND=0"
+        "GDK_BACKEND=x11"
+        "GTK_USE_PORTAL=0"
+        "$wf_bin_running" --profile "${PROFILES_ROOT}/${profile}" --new-tab "$url"
+      )
+      if command -v timeout >/dev/null 2>&1; then
+        tab_cmd=(timeout 8 "${tab_cmd[@]}")
+      fi
+      local tab_err="" tab_rc=0
+      tab_err="$("${tab_cmd[@]}" 2>&1 >/dev/null </dev/null)" || tab_rc=$?
+      if [[ "$tab_rc" -ne 0 ]]; then
+        echo "ERROR: Could not open new tab in running Waterfox (profile=${profile}, exit=${tab_rc})." >&2
+        if [[ -n "$tab_err" ]]; then
+          printf '%s\n' "$tab_err" | tail -n 5 >&2
+        fi
+        echo "HINT: If Waterfox was started before updating guest scripts, run '.\\app-ctl.ps1 restart waterfox' once." >&2
+        return 1
+      fi
+      echo "OPENED_TAB app=${app} profile=${profile} pid=${existing_pid:-scope} display=${DISPLAY_TARGET}"
+      return 0
+    fi
     echo "ALREADY_RUNNING app=${app} profile=${profile} pid=${existing_pid:-scope} display=${DISPLAY_TARGET}"
     return 0
   fi
@@ -381,7 +416,7 @@ cmd_launch() {
       local profile_dir="${PROFILES_ROOT}/${profile}"
       mkdir -p "$profile_dir"
       chmod 0700 "$profile_dir"
-      cmd=("$wf_bin" "--no-remote" "--profile" "$profile_dir")
+      cmd=("$wf_bin" "--new-instance" "--profile" "$profile_dir")
       if [[ -n "$url" ]]; then
         cmd+=("$url")
       fi
@@ -412,6 +447,7 @@ cmd_launch() {
 
   local -a launch_env=(
     "DISPLAY=${DISPLAY_TARGET}"
+    "BROWSER=/usr/local/bin/devinfra-open-url"
     "XDG_SESSION_TYPE=x11"
     "XDG_CURRENT_DESKTOP=GNOME"
     "MOZ_ENABLE_WAYLAND=0"
@@ -531,7 +567,7 @@ cmd_apps() {
     wf_bin="NOT_INSTALLED"
     wf_status="MISSING"
   fi
-  printf '%-18s %-8s %-7s %-34s %s\n' "waterfox" "builtin" "$wf_status" "$wf_bin" "--no-remote"
+  printf '%-18s %-8s %-7s %-34s %s\n' "waterfox" "builtin" "$wf_status" "$wf_bin" "--new-instance"
 
   local xterm_bin xterm_status
   xterm_bin="$(command -v xterm 2>/dev/null || echo "NOT_INSTALLED")"

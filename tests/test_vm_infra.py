@@ -19,6 +19,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 GUEST_EXECUTABLES = [
     "vm/guest/bin/devinfra-lan-guard.sh",
     "vm/guest/bin/app-ctl",
+    "vm/guest/bin/devinfra-open-url",
     "vm/guest/bin/devinfra-app-install.sh",
     "vm/guest/bin/install-waterfox.sh",
     "vm/guest/bin/sync-exit-tz.sh",
@@ -26,6 +27,7 @@ GUEST_EXECUTABLES = [
 ]
 
 GUEST_ALL_FILES = GUEST_EXECUTABLES + [
+    "vm/guest/desktop/devinfra-waterfox-guard.desktop",
     "vm/guest/systemd/devinfra-lan-guard.service",
     "vm/guest/systemd/xpra@.service",
     "vm/guest/cloud-init/user-data.tmpl",
@@ -54,6 +56,9 @@ RELEASE_EXPECTED_FILES = sorted(
         "README.md",
         "devvm.env.example",
         "docs/ADR-001-hyperv-vm-first.md",
+        "docs/ANDROID-STUDIO-GUIDE.md",
+        "docs/NESTED-VIRTUALIZATION-KVM.md",
+        "docs/PROJECT-PASSPORT.md",
         "docs/SPEC-v3-vm-first.md",
         "docs/TROUBLESHOOTING-AND-CHANGELOG.md",
         "tests/test_vm_infra.py",
@@ -65,13 +70,19 @@ RELEASE_EXPECTED_FILES = sorted(
 
 class TestVmInfraV2(unittest.TestCase):
     def test_ps1_files_are_strictly_pure_ascii_st7(self):
-        """ST-7: Pure 7-bit ASCII prevents Russian CP1251 PowerShell 5.1 parse crashes."""
+        """ST-7 + PS 5.1 (.NET 4.8): Pure 7-bit ASCII and no .NET Core-only String.Split(char, int)."""
         for rel in HOST_PS_FILES:
             raw = (REPO_ROOT / rel).read_bytes()
             try:
-                raw.decode("ascii")
+                text = raw.decode("ascii")
             except UnicodeDecodeError as exc:
                 self.fail(f"Non-ASCII byte in {rel} (breaks Windows PowerShell 5.1 CP1251): {exc}")
+            # .NET Framework 4.8 lacks String.Split(char, int); require [char[]]@(...) or -split
+            bad_split = re.search(r"\.Split\(\s*['\"][^'\"]['\"]\s*,\s*\d+\s*\)", text)
+            self.assertIsNone(
+                bad_split,
+                f"PS 5.1 incompatible .Split(char, int) in {rel}: {bad_split.group(0) if bad_split else ''}",
+            )
 
     def test_guest_files_exist_lf_only_and_permissions(self):
         for rel in GUEST_ALL_FILES:
@@ -182,6 +193,12 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("Default_keyring.keyring", ud)
         self.assertIn("/etc/sysctl.d/90-devinfra-perf.conf", ud)
         self.assertIn("vm.swappiness=15", ud)
+        self.assertIn("- xdg-utils", ud)
+        self.assertIn("- zenity", ud)
+        self.assertIn("/usr/local/bin/devinfra-open-url", ud)
+        self.assertIn("/usr/share/applications/devinfra-waterfox-guard.desktop", ud)
+        self.assertIn("/etc/xdg/mimeapps.list", ud)
+        self.assertIn("update-alternatives --install /usr/bin/x-www-browser", ud)
         self.assertNotIn("sudo: false", ud)
 
         dev_section = ud.split("name: dev", 1)[1].split("package_update:", 1)[0]
@@ -298,6 +315,10 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("--min-speed=80", app_ps1)
         self.assertIn("--bandwidth-limit=0", app_ps1)
         self.assertIn("--clipboard=no", app_ps1)
+        self.assertIn("--clipboard-direction=both", app_ps1)
+        self.assertIn("--local-clipboard=CLIPBOARD", app_ps1)
+        self.assertIn("--remote-clipboard=CLIPBOARD", app_ps1)
+        self.assertIn('"fix-clipboard"', app_ps1)
         self.assertIn("--speaker=off", app_ps1)
         self.assertIn("--speaker=on", app_ps1)
         self.assertIn("--av-sync=no", app_ps1)
@@ -321,6 +342,8 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("Get-GuestXpraClientCount", app_ps1)
         self.assertIn("Get-RunningXpraClientPid", app_ps1)
         self.assertIn("Start-Process", app_ps1)
+        self.assertIn("ConvertTo-Win32ArgString", app_ps1)
+        self.assertNotIn("& $xpraExe @xpraArgs", app_ps1)
         self.assertIn("$AppArgs", app_ps1)
 
         common_ps1 = (REPO_ROOT / "vm/host/lib-common.ps1").read_text(encoding="utf-8")
@@ -330,6 +353,11 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("*S-1-5-32-545", common_ps1)
         self.assertIn("*S-1-1-0", common_ps1)
         self.assertIn("Get-ShortOrNormalPath", common_ps1)
+        self.assertIn("Resolve-LiveHyperVDataDir", common_ps1)
+        self.assertIn("Ensure-UsableSshKey", common_ps1)
+        self.assertIn("Test-IsPureAscii", common_ps1)
+        self.assertIn("ConvertTo-Win32ArgString", common_ps1)
+        self.assertIn("function Invoke-VmSshInteractive", common_ps1)
         self.assertIn("Get-NetNeighbor", common_ps1)
         self.assertIn("*${userSid}:(F)", common_ps1)
         self.assertIn("| Out-Host", common_ps1)
@@ -352,6 +380,12 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("NO_AT_BRIDGE=1", guest_appctl)
         self.assertIn("QT_QPA_PLATFORM=xcb", guest_appctl)
         self.assertIn("ELECTRON_OZONE_PLATFORM_HINT=x11", guest_appctl)
+        self.assertIn("BROWSER=/usr/local/bin/devinfra-open-url", guest_appctl)
+        self.assertIn("--new-instance", guest_appctl)
+        self.assertIn("OPENED_TAB", guest_appctl)
+        self.assertIn("DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS}", guest_appctl)
+        self.assertIn("Could not open new tab in running Waterfox", guest_appctl)
+        self.assertNotIn('"--no-remote"', guest_appctl)
         for sub in ("launch|run", "restart", "logs", "apps", "list", "stop", "stop-all", "clients"):
             self.assertIn(f"{sub})", guest_appctl)
 
@@ -359,6 +393,10 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn('APPS_DIR="/etc/devinfra/apps.d"', app_inst)
         self.assertIn("--disable-dev-shm-usage", app_inst)
         self.assertIn("detect_bin_from_package", app_inst)
+        self.assertIn("is_helper_bin_name", app_inst)
+        self.assertIn("list_package_candidate_bins", app_inst)
+        self.assertIn("for known in studio studio.sh", app_inst)
+        self.assertIn('chmod 0755 "$TMP_DIR"', app_inst)
         self.assertIn("local run_as_dev=1", app_inst)
         self.assertIn("--as-root)", app_inst)
         self.assertIn("runuser -u dev", app_inst)
@@ -366,10 +404,42 @@ class TestVmInfraV2(unittest.TestCase):
             self.assertIn(f"{sub})", app_inst)
 
         run_ps1 = (REPO_ROOT / "run-env.ps1").read_text(encoding="utf-8")
+        self.assertIn('"doctor"', run_ps1)
+        self.assertIn('"exec"', run_ps1)
+        self.assertIn("Doctor summary:", run_ps1)
+        self.assertIn("host.vm-datadir", run_ps1)
+        self.assertIn("host.key-duplicates", run_ps1)
+        self.assertIn("guest.ssh-dev", run_ps1)
+        self.assertIn("guest.priv-boundary", run_ps1)
+        self.assertIn("guest.lan-guard", run_ps1)
+        self.assertIn("VM_BLOCK_HOST_LAN", run_ps1)
+        self.assertIn("guest.default-browser", run_ps1)
+        self.assertIn('os.path.realpath("/usr/bin/x-www-browser")', run_ps1)
+        self.assertIn("guest.clock", run_ps1)
+        self.assertIn("guest.disk", run_ps1)
+        self.assertIn("guest.ubuntu-vpn", run_ps1)
+        self.assertIn("/usr/local/sbin/vpn-ctl", run_ps1)
+        self.assertIn("CONFIGURED_DEFAULT_BROWSER", run_ps1)
+        self.assertIn("merge_mimeapps", run_ps1)
+        self.assertIn("inst_res.returncode == 0", run_ps1)
+        self.assertIn('if shutil.which("update-desktop-database"):', run_ps1)
+        self.assertIn('if shutil.which("update-alternatives"):', run_ps1)
+        self.assertIn("except FileNotFoundError:", run_ps1)
         self.assertIn('"sync-guest"', run_ps1)
+        self.assertIn("Invoke-VmSshInteractive", run_ps1)
+        self.assertIsNone(
+            re.search(r"\$\w+\s*=\s*Invoke-VmSshInteractive", run_ps1),
+            "Interactive SSH must never be assigned to a variable (PowerShell redirects stdout into the variable and hangs the shell)",
+        )
         self.assertIn("SYNC_GUEST_OK", run_ps1)
         self.assertIn("Default_keyring.keyring", run_ps1)
         self.assertIn("Run '.\\run-env.ps1 destroy' first to recreate from scratch", run_ps1)
+
+        # Verify all embedded Python heredocs in run-env.ps1 compile cleanly
+        py_blocks = re.findall(r"\$py(?:Doc|Exec|Sync)\s*=\s*@'\r?\n(.*?)\r?\n'@", run_ps1, flags=re.S)
+        self.assertEqual(len(py_blocks), 3, "Expected $pyDoc, $pyExec, and $pySync blocks in run-env.ps1")
+        for idx, block in enumerate(py_blocks):
+            compile(block, f"run-env.ps1:py_block_{idx}", "exec")
 
     def test_hyperv_and_image_p0_2_st4_st6_contracts(self):
         hv = (REPO_ROOT / "vm/host/lib-hyperv.ps1").read_text(encoding="utf-8")
@@ -420,6 +490,8 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("New-AsciiStagingDir", file_ctl)
         self.assertIn("Trim-HostTrailingSlash", file_ctl)
         self.assertIn("Get-SshBaseArgs", file_ctl)
+        self.assertIn("ConvertTo-Win32ArgString", file_ctl)
+        self.assertIn("Start-Process -FilePath $scp.Source", file_ctl)
         self.assertIn("ZIP_STORED", file_ctl)
         self.assertIn("NoCompression", file_ctl)
         self.assertIn("dev@${Ip}", file_ctl)
@@ -443,6 +515,15 @@ class TestVmInfraV2(unittest.TestCase):
         lic = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
         self.assertIn("MIT License", lic)
         self.assertTrue((REPO_ROOT / "docs/TROUBLESHOOTING-AND-CHANGELOG.md").is_file())
+        self.assertTrue((REPO_ROOT / "docs/PROJECT-PASSPORT.md").is_file())
+        self.assertTrue((REPO_ROOT / "docs/NESTED-VIRTUALIZATION-KVM.md").is_file())
+        self.assertTrue((REPO_ROOT / "docs/ANDROID-STUDIO-GUIDE.md").is_file())
+        self.assertTrue((REPO_ROOT / "archive/README.md").is_file())
+        self.assertFalse((REPO_ROOT / "Dockerfile").exists(), "Legacy Dockerfile should be archived under archive/")
+        self.assertFalse((REPO_ROOT / "docker-compose.yaml").exists(), "Legacy docker-compose.yaml should be archived under archive/")
+        self.assertFalse((REPO_ROOT / "unpack-build.ps1").exists(), "Legacy v2 unpack-build.ps1 should be archived under archive/")
+        self.assertFalse((REPO_ROOT / "download-build.html").exists(), "Legacy v2 download-build.html should be archived under archive/")
+        self.assertFalse((REPO_ROOT / "public/download-build.html").exists(), "Legacy v2 public/download-build.html should be removed")
 
     def test_release_zip_clean_v3_layout(self):
         zips = [REPO_ROOT / p for p in ("developer-infra-build.zip", "public/developer-infra-build.zip")]
@@ -455,6 +536,7 @@ class TestVmInfraV2(unittest.TestCase):
                 self.assertEqual(names, RELEASE_EXPECTED_FILES)
                 for name in names:
                     self.assertFalse(name.startswith("ubuntu-vpn/"), name)
+                    self.assertFalse(name.startswith("archive/"), name)
                     self.assertFalse(name.startswith("container/"), name)
                     self.assertFalse(name.startswith("host-vpn/"), name)
                     self.assertNotIn("docker-compose", name)
@@ -467,6 +549,192 @@ class TestVmInfraV2(unittest.TestCase):
                         0o755,
                         f"Zip entry {exec_rel} should have 0755 mode, got {oct(unix_mode)}",
                     )
+
+
+    def test_devinfra_app_install_opt_and_desktop_detection(self):
+        """V3 functional regression: /opt packages (asfp/JetBrains/Chrome), postinst unpacks, and Exec=sh -c."""
+        script = (REPO_ROOT / "vm/guest/bin/devinfra-app-install.sh").read_text(encoding="utf-8")
+        self.assertIn("apt_update_resilient", script)
+        self.assertIn("prompt_fallback_bin", script)
+        self.assertIn("is_ignored_opt_subpath", script)
+
+        bash_test = r'''
+set -euo pipefail
+eval "$(sed -n '1,/^subcmd=/ { /^subcmd=/d; p; }' vm/guest/bin/devinfra-app-install.sh)"
+WORK="$(mktemp -d /tmp/devinfra-inst-test.XXXXXX)"
+OPT1="/opt/test-asfp-$$"
+OPT2="/opt/test-vendor-$$"
+trap 'rm -rf "$WORK" "$OPT1" "$OPT2"' EXIT
+
+# 1. /opt/<app>/bin/* via dpkg -L (skips fsnotifier/format.sh, finds studio.sh then prefers studio)
+mkdir -p "$OPT1/bin" "$OPT1/jbr/bin"
+for f in fsnotifier format.sh inspect.sh studio.sh; do
+  printf '#!/bin/sh\necho ok\n' > "$OPT1/bin/$f"
+  chmod +x "$OPT1/bin/$f"
+done
+printf '#!/bin/sh\necho jbr\n' > "$OPT1/jbr/bin/java"
+chmod +x "$OPT1/jbr/bin/java"
+dpkg() {
+  printf '%s\n' "$OPT1" "$OPT1/bin" "$OPT1/jbr/bin/java" "$OPT1/bin/fsnotifier" "$OPT1/bin/format.sh" "$OPT1/bin/studio.sh"
+}
+[[ "$(detect_bin_from_package android-studio asfp)" == "$OPT1/bin/studio.sh" ]]
+
+printf '#!/bin/sh\necho native\n' > "$OPT1/bin/studio"
+chmod +x "$OPT1/bin/studio"
+dpkg() {
+  printf '%s\n' "$OPT1/bin/fsnotifier" "$OPT1/bin/studio.sh" "$OPT1/bin/studio"
+}
+[[ "$(detect_bin_from_package android-studio asfp)" == "$OPT1/bin/studio" ]]
+
+# 2. postinst-unpacked /opt binary NOT in dpkg -L (discovered via new_bins_list)
+mkdir -p "$OPT2/chrome"
+printf '#!/bin/sh\necho chrome\n' > "$OPT2/chrome/google-chrome"
+chmod +x "$OPT2/chrome/google-chrome"
+printf '%s\n' "$OPT2/chrome/google-chrome" > "$WORK/new_bins"
+dpkg() { return 0; }
+[[ "$(detect_bin_from_package chrome google-chrome-stable "" "$WORK/new_bins")" == "$OPT2/chrome/google-chrome" ]]
+
+# 3. .desktop Exec=sh -c unwrapping and rejection of bare /bin/sh
+cat > "$WORK/wrapped.desktop" <<EOF
+[Desktop Entry]
+Exec=/bin/sh -c '"$OPT1/bin/studio" %f'
+EOF
+[[ "$(extract_desktop_exec_bin "$WORK/wrapped.desktop")" == "$OPT1/bin/studio" ]]
+
+cat > "$WORK/baresh.desktop" <<EOF
+[Desktop Entry]
+Exec=/bin/sh
+EOF
+if extract_desktop_exec_bin "$WORK/baresh.desktop" >/dev/null 2>&1; then
+  echo "FAIL: bare /bin/sh should be rejected" >&2
+  exit 1
+fi
+'''
+        res = subprocess.run(
+            ["bash", "-c", bash_test],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, f"Functional bash test failed:\n{res.stdout}\n{res.stderr}")
+
+    def test_devinfra_open_url_vpn_guard_behavior(self):
+        """V3 functional regression: default browser URL validation, zero-sudo VPN probe, zenity flags, and cancel/accept flow."""
+        desktop = (REPO_ROOT / "vm/guest/desktop/devinfra-waterfox-guard.desktop").read_text(encoding="utf-8")
+        self.assertIn("Exec=/usr/local/bin/devinfra-open-url %u", desktop)
+        self.assertIn("x-scheme-handler/http", desktop)
+        self.assertIn("x-scheme-handler/https", desktop)
+
+        bash_test = r'''
+set -euo pipefail
+source vm/guest/bin/devinfra-open-url
+
+WORK="$(mktemp -d /tmp/devinfra-openurl-test.XXXXXX)"
+trap 'rm -rf "$WORK"' EXIT
+
+# 1. URL validation (including local file starting with '-')
+[[ "$(normalize_and_validate_url 'https://developer.android.com/studio?a=1&b=2')" == 'https://developer.android.com/studio?a=1&b=2' ]]
+printf '<html>ok</html>' > "$WORK/page.html"
+[[ "$(normalize_and_validate_url "$WORK/page.html")" == "file://${WORK}/page.html" ]]
+printf '<html>dash</html>' > "$WORK/-report.html"
+(cd "$WORK" && [[ "$(normalize_and_validate_url '-report.html')" == "file://${WORK}/-report.html" ]])
+if normalize_and_validate_url 'javascript:alert(1)' >/dev/null 2>&1; then
+  echo "FAIL: javascript: scheme must be rejected" >&2
+  exit 1
+fi
+
+# 2. Zero-sudo VPN probe: ACTIVE (host-vpn or devinfra-vpn + sing-tun)
+systemctl() {
+  [[ "${3:-}" == "host-vpn.service" ]] && return 0
+  return 3
+}
+ip() {
+  printf '1: lo: <LOOPBACK>\n2: eth0: <UP>\n3: sing-tun: <POINTOPOINT,UP>\n'
+}
+state="$(detect_guest_vpn_state)"
+[[ "$state" == ACTIVE\|*host-vpn.service*sing-tun* ]]
+
+# 3. Zero-sudo VPN probe: NOT_DETECTED when neither service nor TUN exists
+systemctl() { return 3; }
+ip() { printf '1: lo: <LOOPBACK>\n2: eth0: <UP>\n'; }
+state_off="$(detect_guest_vpn_state)"
+[[ "$state_off" == NOT_DETECTED\|* ]]
+
+# 4. Dialog text includes URL, VPN status, and both Windows + workstation verification hints
+body="$(build_dialog_text 'https://example.com/?x=1&y=2' 'NOT_DETECTED' 'no TUN')"
+[[ "$body" == *"https://example.com/?x=1&y=2"* ]]
+[[ "$body" == *"WARNING: ubuntu-vpn tunnel NOT detected"* ]]
+[[ "$body" == *"vpn-ctl.ps1 status"* ]]
+[[ "$body" == *"sudo vpn-ctl status"* ]]
+
+# 5. Mock zenity verifies --no-markup, --default-cancel, display error vs cancel
+mkdir -p "$WORK/bin"
+cat > "$WORK/bin/zenity" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$ZENITY_ARGS_OUT"
+if [[ -n "${ZENITY_STDERR:-}" ]]; then
+  printf '%s\n' "$ZENITY_STDERR" >&2
+fi
+exit "${ZENITY_RC:-0}"
+EOF
+chmod +x "$WORK/bin/zenity"
+export PATH="$WORK/bin:$PATH"
+export ZENITY_ARGS_OUT="$WORK/zenity.args"
+
+export ZENITY_RC=1 ZENITY_STDERR=""
+rc=0
+confirm_open_url 'https://example.com/?a=1&b=2' 'NOT_DETECTED' 'no TUN' || rc=$?
+[[ "$rc" -eq 1 ]]
+grep -qx -- '--no-markup' "$WORK/zenity.args"
+grep -qx -- '--default-cancel' "$WORK/zenity.args"
+
+export ZENITY_RC=1 ZENITY_STDERR="Gtk-WARNING: cannot open display: :100"
+rc=0
+confirm_open_url 'https://example.com/?a=1&b=2' 'ACTIVE' 'iface=sing-tun' 2>/dev/null || rc=$?
+[[ "$rc" -eq 2 ]]
+
+export ZENITY_RC=0 ZENITY_STDERR=""
+confirm_open_url 'https://example.com/?a=1&b=2' 'ACTIVE' 'service=devinfra-vpn.service, iface=sing-tun'
+grep -qx -- '--no-markup' "$WORK/zenity.args"
+if grep -qx -- '--default-cancel' "$WORK/zenity.args"; then
+  echo "FAIL: --default-cancel should not be set when VPN is ACTIVE" >&2
+  exit 1
+fi
+
+# 6. open_in_waterfox delegates to app-ctl and surfaces warning dialog on launch failure
+cat > "$WORK/bin/mock-app-ctl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$APPCTL_ARGS_OUT"
+if [[ "${APPCTL_FAIL:-0}" -eq 1 ]]; then
+  echo "ERROR: Could not open new tab in running Waterfox" >&2
+  exit 1
+fi
+echo "OPENED_TAB"
+EOF
+chmod +x "$WORK/bin/mock-app-ctl"
+export APP_CTL_BIN="$WORK/bin/mock-app-ctl"
+export APPCTL_ARGS_OUT="$WORK/appctl.args"
+
+export APPCTL_FAIL=0
+open_in_waterfox 'https://example.com/docs'
+grep -qx -- 'launch' "$WORK/appctl.args"
+grep -qx -- 'waterfox' "$WORK/appctl.args"
+grep -qx -- 'https://example.com/docs' "$WORK/appctl.args"
+
+export APPCTL_FAIL=1 ZENITY_RC=0 ZENITY_STDERR=""
+rc=0
+open_in_waterfox 'https://example.com/docs' 2>/dev/null || rc=$?
+[[ "$rc" -eq 1 ]]
+grep -qx -- '--warning' "$WORK/zenity.args"
+grep -qx -- '--no-markup' "$WORK/zenity.args"
+'''
+        res = subprocess.run(
+            ["bash", "-c", bash_test],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, f"Functional devinfra-open-url test failed:\n{res.stdout}\n{res.stderr}")
 
 
 if __name__ == "__main__":
