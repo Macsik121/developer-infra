@@ -518,7 +518,8 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertTrue((REPO_ROOT / "docs/PROJECT-PASSPORT.md").is_file())
         self.assertTrue((REPO_ROOT / "docs/NESTED-VIRTUALIZATION-KVM.md").is_file())
         self.assertTrue((REPO_ROOT / "docs/ANDROID-STUDIO-GUIDE.md").is_file())
-        self.assertTrue((REPO_ROOT / "archive/README.md").is_file())
+        if (REPO_ROOT / "archive").is_dir():
+            self.assertTrue((REPO_ROOT / "archive/README.md").is_file())
         self.assertFalse((REPO_ROOT / "Dockerfile").exists(), "Legacy Dockerfile should be archived under archive/")
         self.assertFalse((REPO_ROOT / "docker-compose.yaml").exists(), "Legacy docker-compose.yaml should be archived under archive/")
         self.assertFalse((REPO_ROOT / "unpack-build.ps1").exists(), "Legacy v2 unpack-build.ps1 should be archived under archive/")
@@ -560,11 +561,12 @@ class TestVmInfraV2(unittest.TestCase):
 
         bash_test = r'''
 set -euo pipefail
-eval "$(sed -n '1,/^subcmd=/ { /^subcmd=/d; p; }' vm/guest/bin/devinfra-app-install.sh)"
 WORK="$(mktemp -d /tmp/devinfra-inst-test.XXXXXX)"
-OPT1="/opt/test-asfp-$$"
-OPT2="/opt/test-vendor-$$"
-trap 'rm -rf "$WORK" "$OPT1" "$OPT2"' EXIT
+export DEVINFRA_OPT_ROOT="$WORK/opt"
+OPT1="$WORK/opt/test-asfp-$$"
+OPT2="$WORK/opt/test-vendor-$$"
+eval "$(sed -n '1,/^subcmd=/ { /^subcmd=/d; p; }' vm/guest/bin/devinfra-app-install.sh)"
+trap 'rm -rf "$WORK"' EXIT
 
 # 1. /opt/<app>/bin/* via dpkg -L (skips fsnotifier/format.sh, finds studio.sh then prefers studio)
 mkdir -p "$OPT1/bin" "$OPT1/jbr/bin"

@@ -12,6 +12,7 @@ set -euo pipefail
 APPS_DIR="/etc/devinfra/apps.d"
 DEV_APPS_DIR="/home/dev/.config/devinfra/apps.d"
 VM_CONF="/etc/devinfra/vm.conf"
+OPT_ROOT="${DEVINFRA_OPT_ROOT:-/opt}"
 TMP_DIR=""
 SNAP_DIR=""
 
@@ -213,8 +214,8 @@ snapshot_bin_candidates() {
       [[ -d "$d" ]] || continue
       find "$d" -maxdepth 1 \( -type f -o -type l \) 2>/dev/null || true
     done
-    if [[ -d /opt ]]; then
-      find /opt -mindepth 2 -maxdepth 4 \( -type f -o -type l \) -perm /111 2>/dev/null \
+    if [[ -d "$OPT_ROOT" ]]; then
+      find "$OPT_ROOT" -mindepth 2 -maxdepth 4 \( -type f -o -type l \) -perm /111 2>/dev/null \
         | grep -Ev '/(lib|lib64|jre|jbr|plugins|resources|locales|node_modules|share|doc)/' || true
     fi
   } | sort -u > "$out_file"
@@ -259,7 +260,7 @@ list_package_candidate_bins() {
     while IFS= read -r candidate; do
       [[ -n "$candidate" ]] || continue
       if [[ -x "$candidate" && ! -d "$candidate" ]]; then
-        if [[ "$candidate" == /opt/* ]] && is_ignored_opt_subpath "$candidate"; then
+        if [[ "$candidate" == "${OPT_ROOT}/"* ]] && is_ignored_opt_subpath "$candidate"; then
           continue
         fi
         if is_helper_bin_name "$(basename "$candidate")"; then
@@ -267,12 +268,12 @@ list_package_candidate_bins() {
         fi
         printf '%s\n' "$candidate"
       fi
-    done < <(dpkg -L "$pkg_name" 2>/dev/null | grep -E '^(/usr(/local)?/bin/[^/]+|/opt/([^/]+/){1,3}[^/]+)$' || true)
+    done < <(dpkg -L "$pkg_name" 2>/dev/null | grep -E "^(/usr(/local)?/bin/[^/]+|${OPT_ROOT}/([^/]+/){1,3}[^/]+)$" || true)
     if [[ -n "$new_bins_list" && -f "$new_bins_list" ]]; then
       while IFS= read -r candidate; do
         [[ -n "$candidate" ]] || continue
         if [[ -x "$candidate" && ! -d "$candidate" ]]; then
-          if [[ "$candidate" == /opt/* ]] && is_ignored_opt_subpath "$candidate"; then
+          if [[ "$candidate" == "${OPT_ROOT}/"* ]] && is_ignored_opt_subpath "$candidate"; then
             continue
           fi
           if is_helper_bin_name "$(basename "$candidate")"; then
@@ -350,7 +351,7 @@ detect_bin_from_package() {
       printf '%s' "$resolved"
       return 0
     fi
-  done < <(dpkg -L "$pkg_name" 2>/dev/null | grep -E '^/(usr(/local)?/share/applications|opt)/.*\.desktop$' || true)
+  done < <(dpkg -L "$pkg_name" 2>/dev/null | grep -E "^(/usr(/local)?/share/applications|${OPT_ROOT})/.*\.desktop$" || true)
 
   if [[ -n "$new_desk_list" && -f "$new_desk_list" ]]; then
     while IFS= read -r desktop_file; do
@@ -385,7 +386,7 @@ detect_bin_from_package() {
       if is_helper_bin_name "$base"; then
         continue
       fi
-      if [[ "$bin_candidate" == /opt/*/bin/* ]]; then
+      if [[ "$bin_candidate" == "${OPT_ROOT}/"*/bin/* ]]; then
         opt_bins+=("$bin_candidate")
       else
         opt_root_bins+=("$bin_candidate")
@@ -393,9 +394,9 @@ detect_bin_from_package() {
     fi
   done < <(
     {
-      dpkg -L "$pkg_name" 2>/dev/null | grep -E '^/opt/([^/]+/){1,3}[^/]+$' || true
+      dpkg -L "$pkg_name" 2>/dev/null | grep -E "^${OPT_ROOT}/([^/]+/){1,3}[^/]+$" || true
       if [[ -n "$new_bins_list" && -f "$new_bins_list" ]]; then
-        grep -E '^/opt/([^/]+/){1,3}[^/]+$' "$new_bins_list" || true
+        grep -E "^${OPT_ROOT}/([^/]+/){1,3}[^/]+$" "$new_bins_list" || true
       fi
     } | sort -u
   )
