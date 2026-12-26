@@ -568,6 +568,14 @@ OPT2="$WORK/opt/test-vendor-$$"
 eval "$(sed -n '1,/^subcmd=/ { /^subcmd=/d; p; }' vm/guest/bin/devinfra-app-install.sh)"
 trap 'rm -rf "$WORK"' EXIT
 
+assert_eq() {
+  local actual="$1" expected="$2" label="$3"
+  if [[ "$actual" != "$expected" ]]; then
+    echo "FAIL [$label]: expected='$expected' actual='$actual'" >&2
+    exit 1
+  fi
+}
+
 # 1. /opt/<app>/bin/* via dpkg -L (skips fsnotifier/format.sh, finds studio.sh then prefers studio)
 mkdir -p "$OPT1/bin" "$OPT1/jbr/bin"
 for f in fsnotifier format.sh inspect.sh studio.sh; do
@@ -579,29 +587,29 @@ chmod +x "$OPT1/jbr/bin/java"
 dpkg() {
   printf '%s\n' "$OPT1" "$OPT1/bin" "$OPT1/jbr/bin/java" "$OPT1/bin/fsnotifier" "$OPT1/bin/format.sh" "$OPT1/bin/studio.sh"
 }
-[[ "$(detect_bin_from_package android-studio asfp)" == "$OPT1/bin/studio.sh" ]]
+assert_eq "$(detect_bin_from_package devinfra-asfp-alias devinfra-asfp-pkg)" "$OPT1/bin/studio.sh" "opt-studio-sh"
 
 printf '#!/bin/sh\necho native\n' > "$OPT1/bin/studio"
 chmod +x "$OPT1/bin/studio"
 dpkg() {
   printf '%s\n' "$OPT1/bin/fsnotifier" "$OPT1/bin/studio.sh" "$OPT1/bin/studio"
 }
-[[ "$(detect_bin_from_package android-studio asfp)" == "$OPT1/bin/studio" ]]
+assert_eq "$(detect_bin_from_package devinfra-asfp-alias devinfra-asfp-pkg)" "$OPT1/bin/studio" "opt-studio-native"
 
-# 2. postinst-unpacked /opt binary NOT in dpkg -L (discovered via new_bins_list)
+# 2. postinst-unpacked /opt binary NOT in dpkg -L (discovered via new_bins_list; avoid colliding with runner's /usr/bin/google-chrome-stable)
 mkdir -p "$OPT2/chrome"
 printf '#!/bin/sh\necho chrome\n' > "$OPT2/chrome/google-chrome"
 chmod +x "$OPT2/chrome/google-chrome"
 printf '%s\n' "$OPT2/chrome/google-chrome" > "$WORK/new_bins"
 dpkg() { return 0; }
-[[ "$(detect_bin_from_package chrome google-chrome-stable "" "$WORK/new_bins")" == "$OPT2/chrome/google-chrome" ]]
+assert_eq "$(detect_bin_from_package devinfra-chrome-alias devinfra-chrome-pkg "" "$WORK/new_bins")" "$OPT2/chrome/google-chrome" "opt-postinst-new-bins"
 
 # 3. .desktop Exec=sh -c unwrapping and rejection of bare /bin/sh
 cat > "$WORK/wrapped.desktop" <<EOF
 [Desktop Entry]
 Exec=/bin/sh -c '"$OPT1/bin/studio" %f'
 EOF
-[[ "$(extract_desktop_exec_bin "$WORK/wrapped.desktop")" == "$OPT1/bin/studio" ]]
+assert_eq "$(extract_desktop_exec_bin "$WORK/wrapped.desktop")" "$OPT1/bin/studio" "desktop-exec-sh-c"
 
 cat > "$WORK/baresh.desktop" <<EOF
 [Desktop Entry]
