@@ -1,0 +1,39 @@
+git clone https://github.com/Macsik121/ubuntu-vpn
+cd ubuntu-vpn
+chmod +x install.sh
+sudo ./install.sh
+
+read -e -p "Open another window/shell to finish ubuntu-vpn setup. Follow the instructions above. Check and then double-check how to works(should be like "vpn-ctl diag" or "curl ipinfo.io/json" inside of the shell. Then and ONLY then continue the deployment of developer-infra by pressing [Enter]: " answer
+
+if [[ -z "$answer" ]]; then
+
+# claude code infrastructure setup
+npm i -g omniroute
+curl -fsSL https://claude.ai/install.sh | bash
+
+echo "You just installed Claude Code. It alone will not work."
+echo "Now omniroute is going to start initializing. You have to go through every step in the beginning in order to set it up."
+echo "what you have to do:"
+echo "1. Continue all the first easy steps;"
+echo "2. Get an API key. Follow the instructions on the initial dashboard of omniroute;"
+echo "3. Login to any google/github/AWS account in provider called 'Kiro AI'."
+echo "Note: 3.1. When registering several accounts, switching IPs is strongly recommended. 3.2. For more safety, check that you don't have any other tabs opened with *.ru domains or some *google.com infrastructure. Signing IN/UP in Kiro will work but your IP might be exposed, so double-check it;"
+echo "4. Run start-claude.sh (take it from an old branch: git clone https://github.com/Macsik121/developer-infra --branch old-docker-devinfra)."
+echo "5. Run: export ANTHROPIC_AUTH_TOKEN=<paste-your-API-key-from-step-2>"
+echo "6. Follow the wizard and choose the following options: 1. Run claude code; [Enter]; 2"
+echo ""
+
+omniroute
+
+# antigravity infrastructure setup
+curl -fsSL https://antigravity.google/cli/install.sh | bash
+
+mkdir devinfra-github-projects
+cd devinfra-github-projects
+
+git clone https://github.com/confeden/Antigravity
+git clone https://github.com/lbjlaq/Antigravity-Manager
+
+else echo "You haven't setup the VPN on your Hyper-V Virtual Machine. The browser and other libraries/services will not work properly"
+
+fi
