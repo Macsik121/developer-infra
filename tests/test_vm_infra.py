@@ -217,6 +217,11 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("libsecret-tools", ud)
         self.assertIn("Default_keyring.keyring", ud)
         self.assertIn("/etc/sysctl.d/90-devinfra-perf.conf", ud)
+        self.assertIn("/etc/systemd/system/user@.service.d/90-devinfra-nice.conf", ud)
+        self.assertIn("LimitNICE=-5", ud)
+        self.assertIn("/etc/security/limits.d/90-devinfra-nice.conf", ud)
+        self.assertIn("/etc/default/grub.d/90-devinfra-preempt.cfg", ud)
+        self.assertIn("preempt=full", ud)
         self.assertIn("/etc/sysctl.d/91-devinfra-ipv6.conf", ud)
         self.assertIn("net.ipv6.conf.lo.disable_ipv6=0", ud)
         self.assertIn("VM_DISABLE_IPV6=__VM_DISABLE_IPV6__", ud)
@@ -322,15 +327,19 @@ class TestVmInfraV2(unittest.TestCase):
             "--av-sync=no",
             "--xvfb=/usr/local/bin/devinfra-xpra-xserver",
             "--ssh-upgrade=no",
-            "--encodings=h264,vp9,vp8,scroll,rgb,jpeg,jpega,png,png/P,png/L",
+            "--encodings=scroll,rgb,h264",
             "--video-encoders=x264,openh264,vpx",
             "--csc-modules=libyuv,cython",
             "--video-scaling=off",
             "--refresh-rate=60",
             "--compress=1",
             "--min-speed=95",
+            "--quality=90",
+            "--min-quality=80",
+            "--auto-refresh-delay=0.25",
             "--bandwidth-detection=no",
             "--bandwidth-limit=0",
+            "Nice=-5",
             "CPUWeight=200",
             "IOWeight=200",
             "--system-tray=no",
@@ -341,9 +350,14 @@ class TestVmInfraV2(unittest.TestCase):
             'umask 077 && od -An -N24 -tx1 /dev/urandom | tr -d "[:space:]"',
             "ExecStopPost=-/bin/rm -f %t/xpra/devinfra-%i.auth",
             "Environment=XPRA_XSERVER_BACKEND=auto",
+            "Environment=XPRA_ALPHA=0",
             "Environment=XPRA_BROWSER_ALPHA_FIX=0",
             "Environment=XPRA_VIDEO_SUBREGION=0",
-            "Environment=XPRA_BATCH_MIN_DELAY=5",
+            "Environment=XPRA_MAX_NONVIDEO_PIXELS=65536",
+            "Environment=XPRA_SCROLL_MIN_PERCENT=20",
+            "Environment=XPRA_BATCH_MIN_DELAY=2",
+            "Environment=XPRA_BATCH_START_DELAY=4",
+            "Environment=XPRA_BATCH_MAX_DELAY=16",
             "Environment=XPRA_REFRESH_ENCODINGS=rgb24,rgb32",
             "Environment=XPRA_WEBP_EFFICIENCY_CUTOFF=0",
             "Environment=XPRA_SOCKET_NODELAY=1",
@@ -368,6 +382,7 @@ class TestVmInfraV2(unittest.TestCase):
             'Driver "dummy"',
             "DacSpeed 30000",
             'Option "ConstantDPI" "true"',
+            'Option "GLXVBlank" "false"',
             "VideoRam 384000",
             'Option "ReducedBlanking" "true"',
             'Option "DontVTSwitch" "true"',
@@ -401,10 +416,16 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("--title=@title@ $titleSuffix", app_ps1)
         self.assertIn("--video-decoders=$($perf.VideoDecoders)", app_ps1)
         self.assertIn("--csc-modules=libyuv,cython", app_ps1)
-        self.assertIn("--encodings=h264,vp9,vp8,scroll,rgb,jpeg,jpega,png,png/P,png/L", app_ps1)
+        self.assertIn("--encodings=scroll,rgb,h264", app_ps1)
         self.assertIn("XPRA_SCROLL_ENCODING", app_ps1)
         self.assertIn("XPRA_B_FRAMES", app_ps1)
         self.assertIn("XPRA_SOCKET_NODELAY", app_ps1)
+        self.assertIn("XPRA_ALPHA", app_ps1)
+        self.assertIn("XPRA_OPENGL_SCALING_FILTER", app_ps1)
+        self.assertIn('"bilinear"', app_ps1)
+        self.assertIn("Set-XpraLowLatencyProcess", app_ps1)
+        self.assertIn("SetProcessInformation", app_ps1)
+        self.assertIn("PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION", app_ps1)
         self.assertIn("--opengl=$GlMode", app_ps1)
         self.assertIn('"noprobe"', app_ps1)
         self.assertIn("XDG_CACHE_HOME", app_ps1)
@@ -465,6 +486,9 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("all,no-mf", common_ps1)
         self.assertIn("enc=${encoding};gl=${openglMode};vd=${videoDecoders}", common_ps1)
         self.assertIn('$scaling     = "1.6"', common_ps1)
+        self.assertIn('$quality     = "90"', common_ps1)
+        self.assertIn('$minQuality  = "80"', common_ps1)
+        self.assertIn('$autoRefresh = "0.25"', common_ps1)
         self.assertIn("function Get-FreeLocalTcpPort", common_ps1)
         self.assertIn('"fast"', common_ps1)
         self.assertIn('"sharp"', common_ps1)
@@ -571,6 +595,9 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("RESTARTING_XPRA", run_ps1)
         self.assertIn("net.ipv4.tcp_slow_start_after_idle=0", run_ps1)
         self.assertIn("net.ipv4.tcp_autocorking=0", run_ps1)
+        self.assertIn("90-devinfra-nice.conf", run_ps1)
+        self.assertIn("--nice=25:25", run_ps1)
+        self.assertIn("90-devinfra-preempt.cfg", run_ps1)
         self.assertIn("xpra.socket", run_ps1)
         self.assertIn("/etc/devinfra/xpra-xorg.conf", run_ps1)
         self.assertIn("/usr/local/bin/devinfra-xpra-xserver", run_ps1)
@@ -949,7 +976,7 @@ out_ok="$(
   vm/guest/bin/devinfra-xpra-xserver -auth /tmp/xauth :100
 )"
 [[ "$out_ok" == XORG_EXEC* ]]
-[[ "$out_ok" == *"-noreset -novtswitch -nolisten tcp"* ]]
+[[ "$out_ok" == *"-noreset -novtswitch -nolisten tcp -bs"* ]]
 [[ "$out_ok" == *"+extension DOUBLE-BUFFER"* ]]
 [[ "$out_ok" == *"-config $WORK/xorg.conf"* ]]
 [[ "$out_ok" == *"-auth /tmp/xauth :100"* ]]
@@ -966,6 +993,7 @@ out_fb="$(
 [[ "$out_fb" == XVFB_EXEC* ]]
 [[ "$out_fb" == *"-screen 0 3840x2160x24"* ]]
 [[ "$out_fb" == *"+extension DOUBLE-BUFFER"* ]]
+[[ "$out_fb" == *"-nolisten tcp -noreset -bs"* ]]
 [[ "$out_fb" == *"-auth /tmp/xauth :100"* ]]
 grep -q "Falling back to Xvfb" "$WORK/fb.err"
 

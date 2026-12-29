@@ -13,11 +13,14 @@ Type=simple
 Environment=XPRA_CLIPBOARD_FLAG=--clipboard=no
 Environment=XPRA_SPEAKER_FLAG=--speaker=off
 Environment=XPRA_XSERVER_BACKEND=auto
+Environment=XPRA_ALPHA=0
 Environment=XPRA_BROWSER_ALPHA_FIX=0
 Environment=XPRA_VIDEO_SUBREGION=0
-Environment=XPRA_BATCH_MIN_DELAY=5
-Environment=XPRA_BATCH_START_DELAY=10
-Environment=XPRA_BATCH_MAX_DELAY=100
+Environment=XPRA_MAX_NONVIDEO_PIXELS=65536
+Environment=XPRA_SCROLL_MIN_PERCENT=20
+Environment=XPRA_BATCH_MIN_DELAY=2
+Environment=XPRA_BATCH_START_DELAY=4
+Environment=XPRA_BATCH_MAX_DELAY=16
 Environment=XPRA_TRUE_LOSSLESS=1
 Environment=XPRA_LOSSLESS_ENCODINGS=rgb24,rgb32
 Environment=XPRA_REFRESH_ENCODINGS=rgb24,rgb32
@@ -25,6 +28,7 @@ Environment=XPRA_WEBP_EFFICIENCY_CUTOFF=0
 Environment=XPRA_SOCKET_NODELAY=1
 Environment=XPRA_SOCKET_CORK=0
 EnvironmentFile=-/etc/devinfra/xpra.env
+Nice=-5
 CPUWeight=200
 IOWeight=200
 ExecStartPre=/bin/mkdir -p %t/xpra
@@ -47,13 +51,16 @@ ExecStart=/usr/bin/xpra start :%i \
   --microphone=off \
   ${XPRA_SPEAKER_FLAG} \
   --av-sync=no \
-  --encodings=h264,vp9,vp8,scroll,rgb,jpeg,jpega,png,png/P,png/L \
+  --encodings=scroll,rgb,h264 \
   --video-encoders=x264,openh264,vpx \
   --csc-modules=libyuv,cython \
   --video-scaling=off \
   --refresh-rate=60 \
   --compress=1 \
   --min-speed=95 \
+  --quality=90 \
+  --min-quality=80 \
+  --auto-refresh-delay=0.25 \
   --bandwidth-detection=no \
   --bandwidth-limit=0 \
   --notifications=no \

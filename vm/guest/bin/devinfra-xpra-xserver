@@ -11,6 +11,7 @@
 set -euo pipefail
 
 BACKEND="${XPRA_XSERVER_BACKEND:-auto}"
+export LP_NUM_THREADS="${LP_NUM_THREADS:-2}"
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
 mkdir -p "$RUNTIME_DIR" 2>/dev/null || RUNTIME_DIR="/tmp"
 
@@ -52,6 +53,7 @@ probe_xorg_conf() {
     -noreset \
     -novtswitch \
     -nolisten tcp \
+    -bs \
     +extension GLX \
     +extension RANDR \
     +extension RENDER \
@@ -96,6 +98,7 @@ launch_xvfb() {
     +extension DOUBLE-BUFFER \
     -nolisten tcp \
     -noreset \
+    -bs \
     "$@"
 }
 
@@ -127,6 +130,7 @@ if [[ -n "$XORG_BIN" && -x "$XORG_BIN" ]] && has_dummy_driver; then
       -noreset \
       -novtswitch \
       -nolisten tcp \
+      -bs \
       +extension GLX \
       +extension RANDR \
       +extension RENDER \

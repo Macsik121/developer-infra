@@ -912,6 +912,67 @@ else:
     print("CONFIGURED_IPV6_HARDENING disabled=0")
 
 subprocess.run(["sysctl", "--system"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+# Allow user@<uid>.service (xpra@100.service + Xorg) to run at Nice=-5 without granting sudo to dev
+user_nice_dropin = pathlib.Path("/etc/systemd/system/user@.service.d/90-devinfra-nice.conf")
+user_nice_dropin.parent.mkdir(parents=True, exist_ok=True)
+nice_dropin_content = (
+    "# Allow user@<uid>.service (xpra@100.service + Xorg) to run at Nice=-5\n"
+    "[Service]\n"
+    "LimitNICE=-5\n"
+)
+if (not user_nice_dropin.is_file()) or (user_nice_dropin.read_text(errors="ignore") != nice_dropin_content):
+    user_nice_dropin.write_text(nice_dropin_content)
+    os.chown(user_nice_dropin, 0, 0)
+    os.chmod(user_nice_dropin, 0o644)
+    xpra_restart_needed = True
+    print(f"CONFIGURED_USER_SLICE_NICE {user_nice_dropin} (LimitNICE=-5)")
+
+pam_nice = pathlib.Path("/etc/security/limits.d/90-devinfra-nice.conf")
+pam_nice.parent.mkdir(parents=True, exist_ok=True)
+pam_nice_content = (
+    "# Allow unprivileged GUI user dev to schedule xpra/Xorg down to Nice=-5\n"
+    "dev - nice -5\n"
+)
+if (not pam_nice.is_file()) or (pam_nice.read_text(errors="ignore") != pam_nice_content):
+    pam_nice.write_text(pam_nice_content)
+    os.chown(pam_nice, 0, 0)
+    os.chmod(pam_nice, 0o644)
+
+# Persist preempt=full in GRUB (survives 50-cloudimg-settings.cfg) + best-effort live debugfs switch
+grub_preempt = pathlib.Path("/etc/default/grub.d/90-devinfra-preempt.cfg")
+grub_preempt_content = (
+    "# Enable full kernel preemption on stock Ubuntu PREEMPT_DYNAMIC kernel for low-latency Xpra GUI\n"
+    'GRUB_CMDLINE_LINUX="${GRUB_CMDLINE_LINUX:+$GRUB_CMDLINE_LINUX }preempt=full"\n'
+)
+grub_cfg = pathlib.Path("/boot/grub/grub.cfg")
+grub_needs_update = False
+if grub_preempt.parent.is_dir():
+    if (not grub_preempt.is_file()) or (grub_preempt.read_text(errors="ignore") != grub_preempt_content):
+        grub_preempt.write_text(grub_preempt_content)
+        os.chown(grub_preempt, 0, 0)
+        os.chmod(grub_preempt, 0o644)
+        grub_needs_update = True
+    elif grub_cfg.is_file() and ("preempt=full" not in grub_cfg.read_text(errors="ignore")):
+        grub_needs_update = True
+    if grub_needs_update and shutil.which("update-grub"):
+        ug = subprocess.run(["update-grub"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=False)
+        if ug.returncode == 0:
+            print("CONFIGURED_GRUB_PREEMPT preempt=full")
+        else:
+            print(f"WARN: update-grub returned {ug.returncode}: {(ug.stderr or '').strip()}")
+
+try:
+    sched_preempt = pathlib.Path("/sys/kernel/debug/sched/preempt")
+    if not sched_preempt.exists():
+        subprocess.run(["mount", "-t", "debugfs", "debugfs", "/sys/kernel/debug"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    if sched_preempt.exists():
+        cur_preempt = sched_preempt.read_text(errors="ignore")
+        if "(full)" not in cur_preempt:
+            sched_preempt.write_text("full\n")
+            print("ENABLED_LIVE_PREEMPT full")
+except Exception as exc:
+    print(f"INFO: live debugfs preempt switch skipped (UEFI Secure Boot lockdown or debugfs unavailable: {exc}); GRUB preempt=full will activate on VM reboot")
 subprocess.run(
     ["systemctl", "disable", "--now",
      "apt-daily.timer", "apt-daily-upgrade.timer", "motd-news.timer",
@@ -1106,6 +1167,19 @@ try:
 
     rdir = f"/run/user/{dev_uid}"
     if os.path.isdir(rdir) and shutil.which("runuser"):
+        # Raise live systemd --user RLIMIT_NICE to 25 (20 - (-5) = 25) so Nice=-5 works even before reboot
+        user_mgr_show = subprocess.run(
+            ["systemctl", "show", "-p", "MainPID", f"user@{dev_uid}.service"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=False,
+        )
+        for uline in (user_mgr_show.stdout or "").splitlines():
+            if uline.startswith("MainPID="):
+                upid = uline.split("=", 1)[1].strip()
+                if upid.isdigit() and int(upid) > 0 and shutil.which("prlimit"):
+                    subprocess.run(
+                        ["prlimit", "--pid", upid, "--nice=25:25"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                    )
         user_env = ["runuser", "-u", "dev", "--", "env", f"XDG_RUNTIME_DIR={rdir}", f"DBUS_SESSION_BUS_ADDRESS=unix:path={rdir}/bus"]
         subprocess.run(user_env + ["systemctl", "--user", "daemon-reload"], check=False)
         if pathlib.Path("/usr/lib/systemd/user/gnome-keyring-daemon.socket").is_file():
@@ -1134,8 +1208,14 @@ try:
                 cmd_p = pathlib.Path(f"/proc/{main_pid}/cmdline")
                 if cmd_p.is_file():
                     cmdline = cmd_p.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
-                    if ("--video-encoders=none" in cmdline) or ("127.0.0.1:14599" not in cmdline) or ("--refresh-rate=60" not in cmdline) or ("--compress=1" not in cmdline) or ("--ssh-upgrade=no" not in cmdline):
+                    if ("--video-encoders=none" in cmdline) or ("127.0.0.1:14599" not in cmdline) or ("--refresh-rate=60" not in cmdline) or ("--compress=1" not in cmdline) or ("--ssh-upgrade=no" not in cmdline) or ("--encodings=scroll,rgb,h264" not in cmdline) or ("--quality=90" not in cmdline):
                         xpra_restart_needed = True
+                    else:
+                        try:
+                            if os.getpriority(os.PRIO_PROCESS, int(main_pid)) > -5:
+                                xpra_restart_needed = True
+                        except OSError:
+                            pass
         if xpra_active and (xpra_restart_needed or not devinfra_auth.is_file()):
             print(f"RESTARTING_XPRA {xpra_unit_name} (applying Xorg Xdummy + low-latency codec + 127.0.0.1:14599 tunnel config)...")
             subprocess.run(user_env + ["systemctl", "--user", "restart", xpra_unit_name], check=False)

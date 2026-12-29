@@ -90,6 +90,68 @@ $XpraFlagsFile     = Join-Path $Paths.DataDir ("xpra-{0}.flags" -f $VmName)
 $XpraOutLog        = Join-Path $Paths.DataDir ("xpra-{0}.out.log" -f $VmName)
 $XpraErrLog        = Join-Path $Paths.DataDir ("xpra-{0}.err.log" -f $VmName)
 
+function Set-XpraLowLatencyProcess {
+    param([System.Diagnostics.Process]$Process)
+    if ($null -eq $Process) { return }
+    try {
+        if ($Process.HasExited) { return }
+    } catch {
+        return
+    }
+    try {
+        $Process.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::AboveNormal
+    } catch {}
+    if (-not ("DevInfra.Win32Power" -as [type])) {
+        try {
+            $powerCs = @"
+using System;
+using System.Runtime.InteropServices;
+namespace DevInfra {
+    public static class Win32Power {
+        public const int ProcessPowerThrottling = 4;
+        public const uint PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1;
+        public const uint PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1;
+        public const uint PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION = 0x4;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct PROCESS_POWER_THROTTLING_STATE {
+            public uint Version;
+            public uint ControlMask;
+            public uint StateMask;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool SetProcessInformation(
+            IntPtr hProcess,
+            int ProcessInformationClass,
+            ref PROCESS_POWER_THROTTLING_STATE ProcessInformation,
+            uint ProcessInformationSize
+        );
+
+        public static bool DisablePowerThrottling(IntPtr hProcess) {
+            if (hProcess == IntPtr.Zero) { return false; }
+            PROCESS_POWER_THROTTLING_STATE state = new PROCESS_POWER_THROTTLING_STATE();
+            state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+            state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+            state.StateMask = 0;
+            uint sz = (uint)Marshal.SizeOf(state);
+            return SetProcessInformation(hProcess, ProcessPowerThrottling, ref state, sz);
+        }
+    }
+}
+"@
+            Add-Type -TypeDefinition $powerCs -Language CSharp -ErrorAction Stop | Out-Null
+        } catch {
+            # Safe fallback on older Windows builds lacking ProcessPowerThrottling
+        }
+    }
+    if ("DevInfra.Win32Power" -as [type]) {
+        try {
+            [void][DevInfra.Win32Power]::DisablePowerThrottling($Process.Handle)
+        } catch {}
+    }
+}
+
 function Stop-XpraProcessTree {
     param([Parameter(Mandatory)][int]$ProcessId)
     if ($ProcessId -le 0) { return }
@@ -279,7 +341,7 @@ function Start-XpraSshTunnel {
             -WindowStyle Hidden `
             -RedirectStandardError $XpraTunnelErrLog `
             -PassThru
-        try { $tunProc.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::AboveNormal } catch {}
+        Set-XpraLowLatencyProcess -Process $tunProc
     } catch {
         return $null
     }
@@ -566,9 +628,9 @@ function Connect-XpraTransport {
             "--bandwidth-limit=0",
             "--video-scaling=off"
         )
-        if ($encoding -ne "webp") {
-            # Exclude slow single-threaded libwebp (16-121ms/frame) so scroll + rgb24/lz4 + libturbojpeg hit 60 FPS
-            $argsList += "--encodings=h264,vp9,vp8,scroll,rgb,jpeg,jpega,png,png/P,png/L"
+        if ($encoding -notin @("webp", "jpeg", "png")) {
+            # Prune slow webp/jpeg/png on local tunnel so scroll + lossless rgb24(lz4) + h264 hit 50-60 FPS
+            $argsList += "--encodings=scroll,rgb,h264"
         }
         $argsList += $clipFlag
         if ($clipFlag -eq "--clipboard=yes") {
@@ -611,15 +673,21 @@ function Connect-XpraTransport {
     $prevScrollEnc   = $env:XPRA_SCROLL_ENCODING
     $prevBFrames     = $env:XPRA_B_FRAMES
     $prevSockNoDelay = $env:XPRA_SOCKET_NODELAY
+    $prevAlpha       = $env:XPRA_ALPHA
+    $prevScaleFilter = $env:XPRA_OPENGL_SCALING_FILTER
+    $prevPingDetails = $env:XPRA_PING_DETAILS
     $env:PYTHONIOENCODING     = "utf-8:replace"
     $env:XPRA_REDIRECT_OUTPUT = "0"
     $env:XPRA_LOG_DIR         = $xpraLogDirSafe
     $env:XPRA_LOG_FILENAME    = $xpraLogName
     $env:XDG_CACHE_HOME       = $xpraCacheDirSafe
-    # Xpra 6.5 Windows client defaults XPRA_SCROLL_ENCODING=0; enable GPU glBlitFramebuffer scroll + low-latency sockets
-    $env:XPRA_SCROLL_ENCODING = "1"
-    $env:XPRA_B_FRAMES        = "0"
-    $env:XPRA_SOCKET_NODELAY  = "1"
+    # Xpra 6.5 Windows client defaults XPRA_SCROLL_ENCODING=0; enable GPU glBlitFramebuffer scroll + low-latency 24-bit opaque GL_LINEAR
+    $env:XPRA_SCROLL_ENCODING       = "1"
+    $env:XPRA_B_FRAMES              = "0"
+    $env:XPRA_SOCKET_NODELAY        = "1"
+    $env:XPRA_ALPHA                 = "0"
+    $env:XPRA_OPENGL_SCALING_FILTER = if ($perf.DesktopScaling -ne "off") { "bilinear" } else { "" }
+    $env:XPRA_PING_DETAILS          = "0"
     try {
         if ($ForceForeground) {
             Write-Info "Attaching hardened Xpra transport in foreground (profile=$($perf.ProfileName), scaling=$($perf.DesktopScaling), transport=$activeTransport, $clipFlag, $speakerFlag, opengl=$openglMode, title badge '$titleSuffix')..."
@@ -628,7 +696,7 @@ function Connect-XpraTransport {
                 $fgArgs = & $buildXpraArgs $openglMode $activeTransport $tunnelInfo
                 $fgArgStr = ConvertTo-Win32ArgString -ArgList $fgArgs
                 $fgProc = Start-Process -FilePath $xpraExe -ArgumentList $fgArgStr -NoNewWindow -PassThru
-                try { $fgProc.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::AboveNormal } catch {}
+                Set-XpraLowLatencyProcess -Process $fgProc
                 $fgProc.WaitForExit()
                 $fgExit = [int]$fgProc.ExitCode
                 $fgElapsedSec = ((Get-Date) - $fgStart).TotalSeconds
@@ -641,7 +709,7 @@ function Connect-XpraTransport {
                     $fgArgs = & $buildXpraArgs $openglMode "ssh" $null
                     $fgArgStr = ConvertTo-Win32ArgString -ArgList $fgArgs
                     $fgProc = Start-Process -FilePath $xpraExe -ArgumentList $fgArgStr -NoNewWindow -PassThru
-                    try { $fgProc.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::AboveNormal } catch {}
+                    Set-XpraLowLatencyProcess -Process $fgProc
                     $fgProc.WaitForExit()
                     return [int]$fgProc.ExitCode
                 }
@@ -712,7 +780,7 @@ function Connect-XpraTransport {
                     -PassThru
             }
             $lastErrLog = $errLog
-            try { $proc.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::AboveNormal } catch {}
+            Set-XpraLowLatencyProcess -Process $proc
             Set-Content -LiteralPath $XpraPidFile -Value ([string]$proc.Id) -Encoding ASCII
             Set-Content -LiteralPath $XpraFlagsFile -Value $desiredSig -Encoding ASCII
 
@@ -752,9 +820,12 @@ function Connect-XpraTransport {
         $env:XPRA_LOG_DIR         = $prevXpraLogDir
         $env:XPRA_LOG_FILENAME    = $prevXpraLogFn
         $env:XDG_CACHE_HOME       = $prevXdgCache
-        $env:XPRA_SCROLL_ENCODING = $prevScrollEnc
-        $env:XPRA_B_FRAMES        = $prevBFrames
-        $env:XPRA_SOCKET_NODELAY  = $prevSockNoDelay
+        $env:XPRA_SCROLL_ENCODING       = $prevScrollEnc
+        $env:XPRA_B_FRAMES              = $prevBFrames
+        $env:XPRA_SOCKET_NODELAY        = $prevSockNoDelay
+        $env:XPRA_ALPHA                 = $prevAlpha
+        $env:XPRA_OPENGL_SCALING_FILTER = $prevScaleFilter
+        $env:XPRA_PING_DETAILS          = $prevPingDetails
     }
 }
 

@@ -687,18 +687,18 @@ function Resolve-XpraPerfProfile {
     if ($rawProfile -eq "sharp") {
         $scaling     = "off"
         $minSpeed    = "90"
-        $quality     = "85"
-        $minQuality  = "65"
-        $autoRefresh = "0.20"
+        $quality     = "95"
+        $minQuality  = "80"
+        $autoRefresh = "0.25"
         $compress    = "1"
         $refreshRate = "60"
     } else {
         # 2560x1600 / 1.6 = exact 1600x1000 (workarea 2560x1504 / 1.6 = exact 1600x940, zero fractional texel drift)
         $scaling     = "1.6"
         $minSpeed    = "95"
-        $quality     = "75"
-        $minQuality  = "50"
-        $autoRefresh = "0.20"
+        $quality     = "90"
+        $minQuality  = "80"
+        $autoRefresh = "0.25"
         $compress    = "1"
         $refreshRate = "60"
     }
