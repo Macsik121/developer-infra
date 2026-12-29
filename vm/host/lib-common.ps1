@@ -184,6 +184,8 @@ function Get-DevVmConfig {
     if ([string]::IsNullOrWhiteSpace($cfg["VM_DISABLE_IPV6"])) { $cfg["VM_DISABLE_IPV6"] = "1" }
     if ([string]::IsNullOrWhiteSpace($cfg["VPN_AUTO_SYNC_TZ"])) { $cfg["VPN_AUTO_SYNC_TZ"] = "1" }
     if ([string]::IsNullOrWhiteSpace($cfg["VM_KEYBOARD_LAYOUTS"])) { $cfg["VM_KEYBOARD_LAYOUTS"] = "us,ru" }
+    if ([string]::IsNullOrWhiteSpace($cfg["XPRA_PERF_PROFILE"])) { $cfg["XPRA_PERF_PROFILE"] = "fast" }
+    if ([string]::IsNullOrWhiteSpace($cfg["XPRA_TRANSPORT_MODE"])) { $cfg["XPRA_TRANSPORT_MODE"] = "tunnel" }
 
     $resolvedDir = Expand-HostPath $cfg["VM_DATA_DIR"]
     $dataDirSource = if ($explicitDataDir) { "devvm.env" } else { "default" }
@@ -665,4 +667,82 @@ function Find-XpraClient {
         if ($found) { return $found.Source }
     }
     return ""
+}
+
+function Resolve-XpraPerfProfile {
+    param([Parameter(Mandatory)][hashtable]$Config)
+    $rawProfile = if ($Config.ContainsKey("XPRA_PERF_PROFILE") -and -not [string]::IsNullOrWhiteSpace($Config["XPRA_PERF_PROFILE"])) {
+        $Config["XPRA_PERF_PROFILE"].Trim().ToLowerInvariant()
+    } else {
+        "fast"
+    }
+    if ($rawProfile -notin @("fast", "sharp")) {
+        Write-WarnMsg "Unknown XPRA_PERF_PROFILE='$rawProfile'; defaulting to 'fast'."
+        $rawProfile = "fast"
+    }
+
+    if ($rawProfile -eq "sharp") {
+        $scaling     = "off"
+        $minSpeed    = "85"
+        $quality     = "85"
+        $minQuality  = "65"
+        $autoRefresh = "0.20"
+        $compress    = "1"
+    } else {
+        $scaling     = "1.5"
+        $minSpeed    = "90"
+        $quality     = "65"
+        $minQuality  = "40"
+        $autoRefresh = "0.25"
+        $compress    = "1"
+    }
+
+    if ($Config.ContainsKey("XPRA_DESKTOP_SCALING") -and -not [string]::IsNullOrWhiteSpace($Config["XPRA_DESKTOP_SCALING"])) {
+        $scaling = $Config["XPRA_DESKTOP_SCALING"].Trim()
+    }
+    if ($Config.ContainsKey("XPRA_MIN_SPEED") -and ($Config["XPRA_MIN_SPEED"].Trim() -match '^\d{1,3}$')) {
+        $minSpeed = $Config["XPRA_MIN_SPEED"].Trim()
+    }
+    if ($Config.ContainsKey("XPRA_QUALITY") -and ($Config["XPRA_QUALITY"].Trim() -match '^\d{1,3}$')) {
+        $quality = $Config["XPRA_QUALITY"].Trim()
+    }
+    if ($Config.ContainsKey("XPRA_MIN_QUALITY") -and ($Config["XPRA_MIN_QUALITY"].Trim() -match '^\d{1,3}$')) {
+        $minQuality = $Config["XPRA_MIN_QUALITY"].Trim()
+    }
+    if ($Config.ContainsKey("XPRA_AUTO_REFRESH_DELAY") -and ($Config["XPRA_AUTO_REFRESH_DELAY"].Trim() -match '^\d+(\.\d+)?$')) {
+        $autoRefresh = $Config["XPRA_AUTO_REFRESH_DELAY"].Trim()
+    }
+
+    $transport = if ($Config.ContainsKey("XPRA_TRANSPORT_MODE") -and -not [string]::IsNullOrWhiteSpace($Config["XPRA_TRANSPORT_MODE"])) {
+        $Config["XPRA_TRANSPORT_MODE"].Trim().ToLowerInvariant()
+    } else {
+        "tunnel"
+    }
+    if ($transport -notin @("tunnel", "ssh")) {
+        Write-WarnMsg "Unknown XPRA_TRANSPORT_MODE='$transport'; defaulting to 'tunnel'."
+        $transport = "tunnel"
+    }
+
+    $sigToken = "prof=${rawProfile};tr=${transport};sc=${scaling};sp=${minSpeed};q=${quality};mq=${minQuality};ar=${autoRefresh};c=${compress}"
+    return @{
+        ProfileName      = $rawProfile
+        DesktopScaling   = $scaling
+        MinSpeed         = $minSpeed
+        Quality          = $quality
+        MinQuality       = $minQuality
+        AutoRefreshDelay = $autoRefresh
+        Compress         = $compress
+        TransportMode    = $transport
+        SignatureToken   = $sigToken
+    }
+}
+
+function Get-FreeLocalTcpPort {
+    $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+    try {
+        $listener.Start()
+        return ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+    } finally {
+        $listener.Stop()
+    }
 }

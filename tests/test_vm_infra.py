@@ -21,6 +21,7 @@ GUEST_EXECUTABLES = [
     "vm/guest/bin/app-ctl",
     "vm/guest/bin/devinfra-open-url",
     "vm/guest/bin/devinfra-app-install.sh",
+    "vm/guest/bin/devinfra-xpra-xserver",
     "vm/guest/bin/install-waterfox.sh",
     "vm/guest/bin/sync-exit-tz.sh",
     "vm/guest/systemd/90-devinfra-lan-guard",
@@ -30,6 +31,7 @@ GUEST_ALL_FILES = GUEST_EXECUTABLES + [
     "vm/guest/desktop/devinfra-waterfox-guard.desktop",
     "vm/guest/systemd/devinfra-lan-guard.service",
     "vm/guest/systemd/xpra@.service",
+    "vm/guest/xpra/xorg.conf",
     "vm/guest/cloud-init/user-data.tmpl",
     "vm/guest/cloud-init/meta-data.tmpl",
     "vm/guest/waterfox/policies.balanced.json",
@@ -155,6 +157,13 @@ class TestVmInfraV2(unittest.TestCase):
             "XPRA_SPEAKER_DEFAULT",
             "XPRA_WINDOW_TITLE_SUFFIX",
             "XPRA_OPENGL",
+            "XPRA_PERF_PROFILE",
+            "XPRA_TRANSPORT_MODE",
+            "XPRA_DESKTOP_SCALING",
+            "XPRA_MIN_SPEED",
+            "XPRA_QUALITY",
+            "XPRA_MIN_QUALITY",
+            "XPRA_AUTO_REFRESH_DELAY",
             "WATERFOX_PRIVACY_PRESET",
             "WATERFOX_DEFAULT_PROFILE",
         ]
@@ -169,6 +178,8 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertEqual(parsed["VM_DISABLE_IPV6"], "1")
         self.assertEqual(parsed["VM_KEYBOARD_LAYOUTS"], "us,ru")
         self.assertEqual(parsed["XPRA_OPENGL"], "noprobe")
+        self.assertEqual(parsed["XPRA_PERF_PROFILE"], "fast")
+        self.assertEqual(parsed["XPRA_TRANSPORT_MODE"], "tunnel")
 
         for forbidden in ("VPN_SUB_URL", "VPN_SUBSCRIPTION_URL", "VLESS://", "TROJAN://", "CLASH_SECRET", "PRIVATE KEY"):
             self.assertNotIn(forbidden, text.upper())
@@ -189,8 +200,13 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("systemctl try-reload-or-restart ssh", ud)
         self.assertIn("chown -R dev:users /home/dev/.config /home/dev/.local /home/dev/.waterfox-profiles", ud)
         self.assertIn("linux-modules-extra-$(uname -r)", ud)
+        self.assertIn("AllowTcpForwarding no", ud)
+        self.assertIn("AllowStreamLocalForwarding local", ud)
+        self.assertNotIn("Match User dev", ud)
         self.assertIn("raw.githubusercontent.com/Xpra-org/xpra/master/packaging/repos/noble/xpra-lts.sources", ud)
-        self.assertIn("xpra xpra-x11 xserver-xorg-video-dummy", ud)
+        self.assertIn("xpra xpra-x11 xserver-xorg-core xserver-xorg-video-dummy", ud)
+        self.assertIn("/etc/devinfra/xpra-xorg.conf", ud)
+        self.assertIn("/usr/local/bin/devinfra-xpra-xserver", ud)
         self.assertIn("/etc/devinfra/xpra.env", ud)
         self.assertIn("gnome-keyring", ud)
         self.assertIn("libsecret-tools", ud)
@@ -296,33 +312,64 @@ class TestVmInfraV2(unittest.TestCase):
             "--microphone=off",
             "--speaker=off",
             "--av-sync=no",
-            "--video-encoders=none",
-            "--csc-modules=none",
-            "--min-speed=80",
+            "--xvfb=/usr/local/bin/devinfra-xpra-xserver",
+            "--video-encoders=x264,openh264,vpx",
+            "--csc-modules=libyuv,cython",
+            "--min-speed=90",
             "--bandwidth-limit=0",
             "--system-tray=no",
             "--mdns=no",
             "--bind=auto",
+            "--bind=%t/xpra/devinfra-%i.sock",
+            "ExecStartPre=/bin/mkdir -p %t/xpra",
+            "Environment=XPRA_XSERVER_BACKEND=auto",
             "EnvironmentFile=-/etc/devinfra/xpra.env",
             "ExecStop=-/usr/local/bin/app-ctl stop-all",
             "TimeoutStopSec=25",
         ):
-            self.assertIn(flag, unit, f"Missing hardened flag {flag} in xpra@.service")
+            self.assertIn(flag, unit, f"Missing hardened/perf flag {flag} in xpra@.service")
+        self.assertNotIn("--video-encoders=none", unit)
+        self.assertNotIn("--csc-modules=none", unit)
         self.assertNotIn("--dbus-proxy", unit)
         self.assertNotIn("--bind-tcp", unit)
         self.assertNotIn("EnvironmentFile=-%h/", unit)
 
+        xorg_conf = (REPO_ROOT / "vm/guest/xpra/xorg.conf").read_text(encoding="utf-8")
+        for token in (
+            'Driver "dummy"',
+            'Option "ConstantDPI" "true"',
+            "VideoRam 192000",
+            'Option "DontVTSwitch" "true"',
+            'Option "AutoAddDevices" "false"',
+            'Option "AutoEnableDevices" "false"',
+            '"2560x1600"',
+            '"1707x1067"',
+        ):
+            self.assertIn(token, xorg_conf, f"Missing {token} in vm/guest/xpra/xorg.conf")
+        self.assertNotIn('Driver "void"', xorg_conf, "Ubuntu 24.04 removed xserver-xorg-input-void")
+
         app_ps1 = (REPO_ROOT / "app-ctl.ps1").read_text(encoding="utf-8")
         self.assertIn("Ensure-DevSshConfig", app_ps1)
+        self.assertIn("Resolve-XpraPerfProfile", app_ps1)
+        self.assertIn("Start-XpraSshTunnel", app_ps1)
+        self.assertIn("Stop-XpraTunnelProcess", app_ps1)
+        self.assertIn("Get-GuestXpraSocketPath", app_ps1)
+        self.assertIn("Test-LocalTcpPortListening", app_ps1)
+        self.assertIn("GetActiveTcpListeners", app_ps1)
+        self.assertIn("ExitOnForwardFailure=yes", app_ps1)
+        self.assertIn("tcp://127.0.0.1:", app_ps1)
         self.assertIn("ssh -F $sshCfgSafe", app_ps1)
         self.assertIn("--ssh=$sshCmd", app_ps1)
         self.assertIn("--title=@title@ $titleSuffix", app_ps1)
         self.assertIn("--opengl=$GlMode", app_ps1)
         self.assertIn('"noprobe"', app_ps1)
         self.assertIn("XDG_CACHE_HOME", app_ps1)
-        self.assertIn("--desktop-scaling=off", app_ps1)
-        self.assertIn("--compress=1", app_ps1)
-        self.assertIn("--min-speed=80", app_ps1)
+        self.assertIn("--desktop-scaling=$($perf.DesktopScaling)", app_ps1)
+        self.assertIn("--compress=$($perf.Compress)", app_ps1)
+        self.assertIn("--min-speed=$($perf.MinSpeed)", app_ps1)
+        self.assertIn("--quality=$($perf.Quality)", app_ps1)
+        self.assertIn("--min-quality=$($perf.MinQuality)", app_ps1)
+        self.assertIn("--auto-refresh-delay=$($perf.AutoRefreshDelay)", app_ps1)
         self.assertIn("--bandwidth-limit=0", app_ps1)
         self.assertIn("--clipboard=no", app_ps1)
         self.assertIn("--clipboard-direction=both", app_ps1)
@@ -360,7 +407,11 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("StrictHostKeyChecking accept-new", common_ps1)
         self.assertIn("aes128-gcm@openssh.com", common_ps1)
         self.assertIn("Compression no", common_ps1)
-        self.assertIn("*S-1-5-32-545", common_ps1)
+        self.assertIn("function Resolve-XpraPerfProfile", common_ps1)
+        self.assertIn("function Get-FreeLocalTcpPort", common_ps1)
+        self.assertIn('"fast"', common_ps1)
+        self.assertIn('"sharp"', common_ps1)
+        self.assertIn('*S-1-5-32-545', common_ps1)
         self.assertIn("*S-1-1-0", common_ps1)
         self.assertIn("Get-ShortOrNormalPath", common_ps1)
         self.assertIn("Resolve-LiveHyperVDataDir", common_ps1)
@@ -455,6 +506,11 @@ class TestVmInfraV2(unittest.TestCase):
             "Interactive SSH must never be assigned to a variable (PowerShell redirects stdout into the variable and hangs the shell)",
         )
         self.assertIn("SYNC_GUEST_OK", run_ps1)
+        self.assertIn("CONFIGURED_SSH_STREAMLOCAL", run_ps1)
+        self.assertIn("RESTARTING_XPRA", run_ps1)
+        self.assertIn("/etc/devinfra/xpra-xorg.conf", run_ps1)
+        self.assertIn("/usr/local/bin/devinfra-xpra-xserver", run_ps1)
+        self.assertIn("xserver-xorg-core", run_ps1)
         self.assertIn("Default_keyring.keyring", run_ps1)
         self.assertIn("Run '.\\run-env.ps1 destroy' first to recreate from scratch", run_ps1)
 
@@ -778,6 +834,95 @@ grep -qx -- '--no-markup' "$WORK/zenity.args"
             text=True,
         )
         self.assertEqual(res.returncode, 0, f"Functional devinfra-open-url test failed:\n{res.stdout}\n{res.stderr}")
+
+    def test_xpra_xserver_wrapper_xdummy_and_fallback(self):
+        """V3 functional regression: Xorg Xdummy -displayfd probe, exec forwarding, Xvfb fallback, and backend override."""
+        bash_test = r'''
+set -euo pipefail
+WORK="$(mktemp -d /tmp/devinfra-xserver-test.XXXXXX)"
+trap 'rm -rf "$WORK"' EXIT
+
+export XDG_RUNTIME_DIR="$WORK/run"
+mkdir -p "$XDG_RUNTIME_DIR" "$WORK/bin"
+printf 'dummy\n' > "$WORK/dummy_drv.so"
+cp vm/guest/xpra/xorg.conf "$WORK/xorg.conf"
+
+cat > "$WORK/bin/mock-xorg-ok" <<'EOF'
+#!/usr/bin/env bash
+for ((i=1; i<=$#; i++)); do
+  if [[ "${!i}" == "-displayfd" ]]; then
+    j=$((i + 1))
+    fd="${!j}"
+    printf '199\n' >&"$fd"
+    sleep 5
+    exit 0
+  fi
+done
+printf 'XORG_EXEC %s\n' "$*"
+EOF
+chmod +x "$WORK/bin/mock-xorg-ok"
+
+cat > "$WORK/bin/mock-xorg-fail" <<'EOF'
+#!/usr/bin/env bash
+echo "(EE) Fatal server error: xf86OpenConsole failed" >&2
+exit 1
+EOF
+chmod +x "$WORK/bin/mock-xorg-fail"
+
+cat > "$WORK/bin/mock-xvfb" <<'EOF'
+#!/usr/bin/env bash
+printf 'XVFB_EXEC %s\n' "$*"
+EOF
+chmod +x "$WORK/bin/mock-xvfb"
+
+# 1. Working non-root Xorg passes -displayfd probe and execs Xorg with DOUBLE-BUFFER + xorg.conf
+out_ok="$(
+  DEVINFRA_XORG_BIN="$WORK/bin/mock-xorg-ok" \
+  DEVINFRA_XVFB_BIN="$WORK/bin/mock-xvfb" \
+  DEVINFRA_DUMMY_DRV="$WORK/dummy_drv.so" \
+  DEVINFRA_XORG_CONF="$WORK/xorg.conf" \
+  XPRA_XSERVER_BACKEND="auto" \
+  vm/guest/bin/devinfra-xpra-xserver -auth /tmp/xauth :100
+)"
+[[ "$out_ok" == XORG_EXEC* ]]
+[[ "$out_ok" == *"-noreset -novtswitch -nolisten tcp"* ]]
+[[ "$out_ok" == *"+extension DOUBLE-BUFFER"* ]]
+[[ "$out_ok" == *"-config $WORK/xorg.conf"* ]]
+[[ "$out_ok" == *"-auth /tmp/xauth :100"* ]]
+
+# 2. Failing Xorg probe falls back cleanly to Xvfb with DOUBLE-BUFFER and 3840x2160x24
+out_fb="$(
+  DEVINFRA_XORG_BIN="$WORK/bin/mock-xorg-fail" \
+  DEVINFRA_XVFB_BIN="$WORK/bin/mock-xvfb" \
+  DEVINFRA_DUMMY_DRV="$WORK/dummy_drv.so" \
+  DEVINFRA_XORG_CONF="$WORK/xorg.conf" \
+  XPRA_XSERVER_BACKEND="auto" \
+  vm/guest/bin/devinfra-xpra-xserver -auth /tmp/xauth :100 2>"$WORK/fb.err"
+)"
+[[ "$out_fb" == XVFB_EXEC* ]]
+[[ "$out_fb" == *"-screen 0 3840x2160x24"* ]]
+[[ "$out_fb" == *"+extension DOUBLE-BUFFER"* ]]
+[[ "$out_fb" == *"-auth /tmp/xauth :100"* ]]
+grep -q "Falling back to Xvfb" "$WORK/fb.err"
+
+# 3. Explicit XPRA_XSERVER_BACKEND=xvfb bypasses Xorg completely
+out_force="$(
+  DEVINFRA_XORG_BIN="$WORK/bin/mock-xorg-ok" \
+  DEVINFRA_XVFB_BIN="$WORK/bin/mock-xvfb" \
+  DEVINFRA_DUMMY_DRV="$WORK/dummy_drv.so" \
+  DEVINFRA_XORG_CONF="$WORK/xorg.conf" \
+  XPRA_XSERVER_BACKEND="xvfb" \
+  vm/guest/bin/devinfra-xpra-xserver :100
+)"
+[[ "$out_force" == XVFB_EXEC*":100" ]]
+'''
+        res = subprocess.run(
+            ["bash", "-c", bash_test],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, f"Functional devinfra-xpra-xserver test failed:\n{res.stdout}\n{res.stderr}")
 
 
 if __name__ == "__main__":

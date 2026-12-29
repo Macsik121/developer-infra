@@ -752,6 +752,8 @@ os.execvp("/bin/bash", ["bash", "-lc", cmd])
             @{ src = "systemd\devinfra-lan-guard.service";    dst = "/etc/systemd/system/devinfra-lan-guard.service";              mode = "0644" }
             @{ src = "systemd\90-devinfra-lan-guard";         dst = "/etc/networkd-dispatcher/routable.d/90-devinfra-lan-guard";   mode = "0755" }
             @{ src = "systemd\xpra@.service";                 dst = "/etc/systemd/user/xpra@.service";                             mode = "0644" }
+            @{ src = "xpra\xorg.conf";                        dst = "/etc/devinfra/xpra-xorg.conf";                                mode = "0644" }
+            @{ src = "bin\devinfra-xpra-xserver";             dst = "/usr/local/bin/devinfra-xpra-xserver";                        mode = "0755" }
             @{ src = "waterfox\policies.balanced.json";       dst = "/etc/devinfra/waterfox/policies.balanced.json";               mode = "0644" }
             @{ src = "waterfox\policies.strict-rfp.json";     dst = "/etc/devinfra/waterfox/policies.strict-rfp.json";             mode = "0644" }
         )
@@ -771,14 +773,56 @@ os.execvp("/bin/bash", ["bash", "-lc", cmd])
 import base64, json, os, pathlib, pwd, shutil, subprocess, sys
 
 items = json.loads(sys.stdin.read())
+xpra_restart_needed = False
+xpra_watch_paths = {
+    "/etc/systemd/user/xpra@.service",
+    "/etc/devinfra/xpra-xorg.conf",
+    "/usr/local/bin/devinfra-xpra-xserver",
+}
 for it in items:
     dst = pathlib.Path(it["dst"])
     dst.parent.mkdir(parents=True, exist_ok=True)
     data = base64.b64decode(it["b64"])
+    old_data = dst.read_bytes() if dst.is_file() else None
+    if str(dst) in xpra_watch_paths and old_data != data:
+        xpra_restart_needed = True
     dst.write_bytes(data)
     os.chown(dst, 0, 0)
     os.chmod(dst, int(it["mode"], 8))
     print(f"SYNCED {it['mode']} {dst}")
+
+# Enable local-only SSH StreamLocal forwarding for direct Xpra Unix-socket tunnel (keeps AllowTcpForwarding no; no Match block before UsePAM)
+sshd_dropin = pathlib.Path("/etc/ssh/sshd_config.d/99-devinfra-hardening.conf")
+if sshd_dropin.is_file():
+    sshd_cur = sshd_dropin.read_text(errors="ignore")
+    if ("AllowStreamLocalForwarding local" not in sshd_cur) or ("Match User dev" in sshd_cur):
+        sshd_new = (
+            "# Hardened SSH configuration for developer-infra v3.0\n"
+            "PermitRootLogin no\n"
+            "PasswordAuthentication no\n"
+            "KbdInteractiveAuthentication no\n"
+            "ChallengeResponseAuthentication no\n"
+            "PubkeyAuthentication yes\n"
+            "AllowUsers dev vmadmin\n"
+            "X11Forwarding no\n"
+            "AllowTcpForwarding no\n"
+            "AllowStreamLocalForwarding local\n"
+            "AllowAgentForwarding no\n"
+            "PermitTunnel no\n"
+            "ClientAliveInterval 30\n"
+            "ClientAliveCountMax 3\n"
+        )
+        backup = sshd_cur
+        sshd_dropin.write_text(sshd_new)
+        os.chown(sshd_dropin, 0, 0)
+        os.chmod(sshd_dropin, 0o644)
+        chk = subprocess.run(["sshd", "-t"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=False)
+        if chk.returncode == 0:
+            subprocess.run(["systemctl", "try-reload-or-restart", "ssh"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            print("CONFIGURED_SSH_STREAMLOCAL local (AllowTcpForwarding=no)")
+        else:
+            sshd_dropin.write_text(backup)
+            print(f"WARN: sshd -t failed after StreamLocal update, reverted: {chk.stderr.strip()}")
 
 # P0-2: Ensure root-owned /etc/devinfra/xpra.env exists; safely migrate valid clipboard opt-in if present
 sys_xpra_env = pathlib.Path("/etc/devinfra/xpra.env")
@@ -972,6 +1016,10 @@ try:
         need_pkgs.append("zenity")
     if not shutil.which("setxkbmap"):
         need_pkgs.append("x11-xkb-utils")
+    if not (pathlib.Path("/usr/lib/xorg/Xorg").is_file() or shutil.which("Xorg")):
+        need_pkgs.append("xserver-xorg-core")
+    if not (pathlib.Path("/usr/lib/xorg/modules/drivers/dummy_drv.so").is_file() or pathlib.Path("/usr/lib/x86_64-linux-gnu/xorg/modules/drivers/dummy_drv.so").is_file()):
+        need_pkgs.append("xserver-xorg-video-dummy")
     if need_pkgs:
         env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
         if bootstrap_proxy:
@@ -987,6 +1035,8 @@ try:
         )
         if inst_res.returncode == 0:
             print("INSTALLED_GUEST_DEPS " + " ".join(need_pkgs))
+            if "xserver-xorg-core" in need_pkgs or "xserver-xorg-video-dummy" in need_pkgs:
+                xpra_restart_needed = True
         else:
             print(
                 "WARN: failed to install guest deps ("
@@ -1000,19 +1050,19 @@ try:
 
     rdir = f"/run/user/{dev_uid}"
     if os.path.isdir(rdir) and shutil.which("runuser"):
-        subprocess.run(
-            ["runuser", "-u", "dev", "--", "env", f"XDG_RUNTIME_DIR={rdir}",
-             f"DBUS_SESSION_BUS_ADDRESS=unix:path={rdir}/bus",
-             "systemctl", "--user", "daemon-reload"],
-            check=False,
-        )
+        user_env = ["runuser", "-u", "dev", "--", "env", f"XDG_RUNTIME_DIR={rdir}", f"DBUS_SESSION_BUS_ADDRESS=unix:path={rdir}/bus"]
+        subprocess.run(user_env + ["systemctl", "--user", "daemon-reload"], check=False)
         if pathlib.Path("/usr/lib/systemd/user/gnome-keyring-daemon.socket").is_file():
-            subprocess.run(
-                ["runuser", "-u", "dev", "--", "env", f"XDG_RUNTIME_DIR={rdir}",
-                 f"DBUS_SESSION_BUS_ADDRESS=unix:path={rdir}/bus",
-                 "systemctl", "--user", "enable", "--now", "gnome-keyring-daemon.socket"],
-                check=False,
-            )
+            subprocess.run(user_env + ["systemctl", "--user", "enable", "--now", "gnome-keyring-daemon.socket"], check=False)
+        xpra_unit_name = f"xpra@{disp}.service"
+        xpra_active = subprocess.run(
+            user_env + ["systemctl", "--user", "is-active", "--quiet", xpra_unit_name],
+            check=False,
+        ).returncode == 0
+        devinfra_sock = pathlib.Path(f"{rdir}/xpra/devinfra-{disp}.sock")
+        if xpra_active and (xpra_restart_needed or not devinfra_sock.is_socket()):
+            print(f"RESTARTING_XPRA {xpra_unit_name} (applying Xorg Xdummy + low-latency codec/socket config)...")
+            subprocess.run(user_env + ["systemctl", "--user", "restart", xpra_unit_name], check=False)
         if kb_layouts and shutil.which("setxkbmap") and pathlib.Path(f"/tmp/.X11-unix/X{disp}").is_socket():
             subprocess.run(
                 ["runuser", "-u", "dev", "--", "env", f"DISPLAY=:{disp}",

@@ -82,10 +82,11 @@ if ($Profile -notmatch '^[A-Za-z0-9._-]{1,48}$') {
     throw "Invalid profile name '$Profile'. Allowed: [A-Za-z0-9._-] (1..48 chars)."
 }
 
-$XpraPidFile   = Join-Path $Paths.DataDir ("xpra-{0}.pid" -f $VmName)
-$XpraFlagsFile = Join-Path $Paths.DataDir ("xpra-{0}.flags" -f $VmName)
-$XpraOutLog    = Join-Path $Paths.DataDir ("xpra-{0}.out.log" -f $VmName)
-$XpraErrLog    = Join-Path $Paths.DataDir ("xpra-{0}.err.log" -f $VmName)
+$XpraPidFile       = Join-Path $Paths.DataDir ("xpra-{0}.pid" -f $VmName)
+$XpraTunnelPidFile = Join-Path $Paths.DataDir ("xpra-{0}.tunnel.pid" -f $VmName)
+$XpraFlagsFile     = Join-Path $Paths.DataDir ("xpra-{0}.flags" -f $VmName)
+$XpraOutLog        = Join-Path $Paths.DataDir ("xpra-{0}.out.log" -f $VmName)
+$XpraErrLog        = Join-Path $Paths.DataDir ("xpra-{0}.err.log" -f $VmName)
 
 function Stop-XpraProcessTree {
     param([Parameter(Mandatory)][int]$ProcessId)
@@ -111,12 +112,154 @@ function Stop-XpraProcessTree {
     }
 }
 
+function Stop-XpraTunnelProcess {
+    param([string]$DisplayNum = "")
+    if (Test-Path -LiteralPath $XpraTunnelPidFile) {
+        $rawTid = (Get-Content -LiteralPath $XpraTunnelPidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+        if ($rawTid -and ($rawTid.Trim() -match '^\d+$')) {
+            $tidInt = [int]$rawTid.Trim()
+            $tproc = Get-Process -Id $tidInt -ErrorAction SilentlyContinue
+            if ($tproc -and $tproc.ProcessName -like 'ssh*') {
+                Stop-XpraProcessTree -ProcessId $tidInt
+            }
+        }
+        Remove-Item -LiteralPath $XpraTunnelPidFile -Force -ErrorAction SilentlyContinue
+    }
+    try {
+        $sshProcs = Get-CimInstance Win32_Process -Filter "Name = 'ssh.exe'" -ErrorAction SilentlyContinue
+        foreach ($p in @($sshProcs)) {
+            if (-not $p.CommandLine) { continue }
+            $cl = [string]$p.CommandLine
+            if ($cl.Contains("127.0.0.1:") -and $cl.Contains("/xpra/") -and $cl.Contains("dev@")) {
+                if ([string]::IsNullOrWhiteSpace($DisplayNum) -or $cl.Contains($DisplayNum)) {
+                    Stop-XpraProcessTree -ProcessId ([int]$p.ProcessId)
+                }
+            }
+        }
+    } catch {
+        # Best effort only
+    }
+}
+
+function Test-LocalTcpPortListening {
+    param([Parameter(Mandatory)][int]$Port)
+    try {
+        $eps = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+        foreach ($ep in $eps) {
+            if ($ep.Port -eq $Port -and $ep.Address.Equals([System.Net.IPAddress]::Loopback)) {
+                return $true
+            }
+        }
+    } catch {
+        return $false
+    }
+    return $false
+}
+
+function Get-GuestXpraSocketPath {
+    param(
+        [Parameter(Mandatory)][string]$Ip,
+        [Parameter(Mandatory)][string]$DisplayNum
+    )
+    $ssh = Get-Command ssh.exe -ErrorAction SilentlyContinue
+    if (-not $ssh) { return "" }
+    $probeCmd = "rdir=/run/user/`$(id -u); for s in `$rdir/xpra/devinfra-${DisplayNum}.sock `$rdir/xpra/${DisplayNum}/socket `$rdir/xpra/*-${DisplayNum}; do [ -S `$s ] && printf '%s\n' `$s && exit 0; done; exit 1"
+    $sshArgs = @(Get-SshBaseArgs -KeyPath $Paths.DevKeyPath -KnownHostsPath $Paths.KnownHostsPath)
+    $sshArgs += "dev@${Ip}"
+    $sshArgs += $probeCmd
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = (& $ssh.Source @sshArgs 2>$null)
+        $rc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($rc -ne 0 -or -not $out) { return "" }
+    $sockPath = ([string]($out | Select-Object -First 1)).Trim()
+    if ($sockPath -match '^/[A-Za-z0-9._/-]+$') {
+        return $sockPath
+    }
+    return ""
+}
+
+function Start-XpraSshTunnel {
+    param(
+        [Parameter(Mandatory)][string]$Ip,
+        [Parameter(Mandatory)][string]$DisplayNum,
+        [Parameter(Mandatory)][string]$SshConfigPath
+    )
+    $ssh = Get-Command ssh.exe -ErrorAction SilentlyContinue
+    if (-not $ssh) { return $null }
+
+    $remoteSock = Get-GuestXpraSocketPath -Ip $Ip -DisplayNum $DisplayNum
+    if ([string]::IsNullOrWhiteSpace($remoteSock)) {
+        return $null
+    }
+
+    $localPort = Get-FreeLocalTcpPort
+    $tunArgs = @(
+        "-F", $SshConfigPath,
+        "-N", "-T",
+        "-o", "ExitOnForwardFailure=yes",
+        "-o", "Compression=no",
+        "-L", "127.0.0.1:${localPort}:${remoteSock}",
+        "dev@${Ip}"
+    )
+    $tunArgStr = ConvertTo-Win32ArgString -ArgList $tunArgs
+    try {
+        $tunProc = Start-Process -FilePath $ssh.Source -ArgumentList $tunArgStr -WindowStyle Hidden -PassThru
+    } catch {
+        return $null
+    }
+
+    $ready = $false
+    for ($i = 0; $i -lt 40; $i++) {
+        if ($tunProc.HasExited) {
+            break
+        }
+        if (Test-LocalTcpPortListening -Port $localPort) {
+            $ready = $true
+            break
+        }
+        Start-Sleep -Milliseconds 100
+    }
+
+    if ($ready -and (-not $tunProc.HasExited)) {
+        Ensure-Directory $Paths.DataDir
+        Set-Content -LiteralPath $XpraTunnelPidFile -Value ([string]$tunProc.Id) -Encoding ASCII
+        return @{
+            Pid          = [int]$tunProc.Id
+            Port         = $localPort
+            RemoteSocket = $remoteSock
+        }
+    }
+
+    Stop-XpraProcessTree -ProcessId ([int]$tunProc.Id)
+    Remove-Item -LiteralPath $XpraTunnelPidFile -Force -ErrorAction SilentlyContinue
+    return $null
+}
+
+function Test-ActiveXpraTunnelHealthy {
+    if (-not (Test-Path -LiteralPath $XpraTunnelPidFile)) {
+        return $false
+    }
+    $rawTid = (Get-Content -LiteralPath $XpraTunnelPidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if ($rawTid -and ($rawTid.Trim() -match '^\d+$')) {
+        $tproc = Get-Process -Id ([int]$rawTid.Trim()) -ErrorAction SilentlyContinue
+        if ($tproc -and $tproc.ProcessName -like 'ssh*') {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Get-RunningXpraClientPid {
     param(
         [string]$Ip,
         [string]$DisplayNum
     )
-    $needle = "ssh://dev@${Ip}/${DisplayNum}"
+    $sshNeedle = "ssh://dev@${Ip}/${DisplayNum}"
     # 1. Fast check via saved PID file, verifying it still targets the current VM IP & display
     if (Test-Path -LiteralPath $XpraPidFile) {
         $rawPid = (Get-Content -LiteralPath $XpraPidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
@@ -126,11 +269,26 @@ function Get-RunningXpraClientPid {
             if ($proc -and $proc.ProcessName -like 'Xpra*') {
                 $cimProc = Get-CimInstance Win32_Process -Filter "ProcessId = $pidInt" -ErrorAction SilentlyContinue
                 if ($cimProc -and $cimProc.CommandLine) {
-                    if ($cimProc.CommandLine.Contains($needle)) {
+                    $cl = [string]$cimProc.CommandLine
+                    if ($cl.Contains($sshNeedle)) {
                         return $pidInt
                     }
-                    # Stale Xpra client attached to an old VM IP (e.g. before reboot): clean it up
+                    if ($cl.Contains("tcp://127.0.0.1:")) {
+                        $flagOk = $false
+                        if (Test-Path -LiteralPath $XpraFlagsFile) {
+                            $fRaw = ([string](Get-Content -LiteralPath $XpraFlagsFile -ErrorAction SilentlyContinue | Select-Object -First 1)).Trim()
+                            $fParts = $fRaw.Split([char[]]@('|'))
+                            if ($fParts.Count -ge 2 -and $fParts[0] -eq $Ip -and $fParts[1] -eq $DisplayNum) {
+                                $flagOk = $true
+                            }
+                        }
+                        if ($flagOk -and (Test-ActiveXpraTunnelHealthy)) {
+                            return $pidInt
+                        }
+                    }
+                    # Stale Xpra client attached to an old VM IP or dead tunnel: clean it up
                     Stop-XpraProcessTree -ProcessId $pidInt
+                    Stop-XpraTunnelProcess -DisplayNum $DisplayNum
                 } else {
                     return $pidInt
                 }
@@ -138,13 +296,14 @@ function Get-RunningXpraClientPid {
         }
         Remove-Item -LiteralPath $XpraPidFile -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $XpraFlagsFile -Force -ErrorAction SilentlyContinue
+        Stop-XpraTunnelProcess -DisplayNum $DisplayNum
     }
 
     # 2. Fallback: scan running Xpra client processes matching this VM session
     try {
         $procs = Get-CimInstance Win32_Process -Filter "Name LIKE 'Xpra%.exe'" -ErrorAction SilentlyContinue
         foreach ($p in @($procs)) {
-            if ($p.CommandLine -and $p.CommandLine.Contains($needle)) {
+            if ($p.CommandLine -and $p.CommandLine.Contains($sshNeedle)) {
                 return [int]$p.ProcessId
             }
         }
@@ -187,13 +346,18 @@ function Stop-AllSessionXpraClients {
     try {
         $procs = Get-CimInstance Win32_Process -Filter "Name LIKE 'Xpra%.exe'" -ErrorAction SilentlyContinue
         foreach ($p in @($procs)) {
-            if ($p.CommandLine -and $p.CommandLine.Contains("ssh://dev@") -and $p.CommandLine.Contains("/${DisplayNum}")) {
+            if (-not $p.CommandLine) { continue }
+            $cl = [string]$p.CommandLine
+            $isSshSession = ($cl.Contains("ssh://dev@") -and $cl.Contains("/${DisplayNum}"))
+            $isTunSession = ($cl.Contains("tcp://127.0.0.1:") -and $cl.Contains("--title=@title@"))
+            if ($isSshSession -or $isTunSession) {
                 Stop-XpraProcessTree -ProcessId ([int]$p.ProcessId)
             }
         }
     } catch {
         # Best effort only
     }
+    Stop-XpraTunnelProcess -DisplayNum $DisplayNum
 }
 
 function Connect-XpraTransport {
@@ -214,11 +378,13 @@ function Connect-XpraTransport {
         $openglMode = "noprobe"
     }
 
+    $perf = Resolve-XpraPerfProfile -Config $Config
+
     $prevClipOn = $false
     $prevSpkOn  = $false
     if (Test-Path -LiteralPath $XpraFlagsFile) {
         $prevSigRaw = ([string](Get-Content -LiteralPath $XpraFlagsFile -ErrorAction SilentlyContinue | Select-Object -First 1)).Trim()
-        $prevParts  = $prevSigRaw.Split('|')
+        $prevParts  = $prevSigRaw.Split([char[]]@('|'))
         if ($prevParts.Count -ge 4 -and $prevParts[0] -eq $Ip -and $prevParts[1] -eq $displayNum) {
             if ($prevParts[2] -eq "--clipboard=yes") { $prevClipOn = $true }
             if ($prevParts[3] -eq "--speaker=on")    { $prevSpkOn  = $true }
@@ -229,13 +395,13 @@ function Connect-XpraTransport {
     $useSpk      = $Audio -or ($Config.ContainsKey("XPRA_SPEAKER_DEFAULT") -and $Config["XPRA_SPEAKER_DEFAULT"] -eq "1") -or ((-not $AllowFlagDowngrade) -and $prevSpkOn)
     $clipFlag    = if ($useClip) { "--clipboard=yes" } else { "--clipboard=no" }
     $speakerFlag = if ($useSpk)  { "--speaker=on" } else { "--speaker=off" }
-    $desiredSig  = "${Ip}|${displayNum}|${clipFlag}|${speakerFlag}"
+    $desiredSig  = "${Ip}|${displayNum}|${clipFlag}|${speakerFlag}|$($perf.SignatureToken)"
 
     if (-not $ForceForeground) {
         $existingPid = Get-RunningXpraClientPid -Ip $Ip -DisplayNum $displayNum
         if ($existingPid -gt 0) {
             if ($ForceReconnect) {
-                Write-Info "Re-attaching Xpra viewer (PID $existingPid) with $clipFlag, $speakerFlag..."
+                Write-Info "Re-attaching Xpra viewer (PID $existingPid) with profile=$($perf.ProfileName), $clipFlag, $speakerFlag..."
                 Stop-XpraProcessTree -ProcessId $existingPid
                 Stop-AllSessionXpraClients -DisplayNum $displayNum
                 Remove-Item -LiteralPath $XpraPidFile -Force -ErrorAction SilentlyContinue
@@ -249,23 +415,24 @@ function Connect-XpraTransport {
             if (Test-Path -LiteralPath $XpraFlagsFile) {
                 $activeSig = ([string](Get-Content -LiteralPath $XpraFlagsFile -ErrorAction SilentlyContinue | Select-Object -First 1)).Trim()
             }
-            $activeParts = $activeSig.Split('|')
+            $activeParts = $activeSig.Split([char[]]@('|'))
             $sameTarget  = ($activeParts.Count -ge 4 -and $activeParts[0] -eq $Ip -and $activeParts[1] -eq $displayNum)
-            $noFlagsFile = [string]::IsNullOrWhiteSpace($activeSig)
             $activeClip  = if ($sameTarget) { $activeParts[2] } else { "" }
             $activeSpk   = if ($sameTarget) { $activeParts[3] } else { "" }
+            $activePerf  = if ($activeParts.Count -ge 5) { $activeParts[4] } else { "" }
+            $samePerf    = ($activePerf -eq $perf.SignatureToken)
             $needUpgrade = ($Clipboard -and $activeClip -ne "--clipboard=yes") -or ($Audio -and $activeSpk -ne "--speaker=on")
-            $canReuse    = ($activeSig -eq $desiredSig) -or (($sameTarget -or $noFlagsFile) -and (-not $AllowFlagDowngrade) -and (-not $needUpgrade))
+            $canReuse    = ($activeSig -eq $desiredSig) -or ($sameTarget -and $samePerf -and (-not $AllowFlagDowngrade) -and (-not $needUpgrade))
 
             if ($canReuse) {
                 $guestClients = Get-GuestXpraClientCount -Ip $Ip
                 if ($guestClients -ne 0) {
-                    Write-Ok "Xpra session is already active (PID $existingPid); window will appear on your desktop automatically."
+                    Write-Ok "Xpra session is already active (PID $existingPid, profile=$($perf.ProfileName)); window will appear on your desktop automatically."
                     return 0
                 }
                 Write-WarnMsg "Local Xpra client (PID $existingPid) is detached on guest :$displayNum (clients=0); re-attaching viewer..."
             } else {
-                Write-Info "Requested Xpra target/flags ($clipFlag, $speakerFlag) differ from active viewer (PID $existingPid); re-attaching viewer..."
+                Write-Info "Requested Xpra profile/flags (profile=$($perf.ProfileName), $clipFlag, $speakerFlag) differ from active viewer (PID $existingPid); re-attaching viewer..."
             }
             Stop-XpraProcessTree -ProcessId $existingPid
             Stop-AllSessionXpraClients -DisplayNum $displayNum
@@ -279,26 +446,48 @@ function Connect-XpraTransport {
 
     $xpraExe = Find-XpraClient -Config $Config
     if ([string]::IsNullOrWhiteSpace($xpraExe)) {
-        throw "Windows Xpra 6.x client not found. Install Xpra 6.x (https://xpra.org/trac/wiki/Download) or set XPRA_CLIENT_PATH in devvm.env."
+        throw "Windows Xpra client not found. Install Xpra (https://xpra.org/trac/wiki/Download) or set XPRA_CLIENT_PATH in devvm.env."
     }
 
     # P1-2 / ST-4: Force native Windows OpenSSH using generated SSH config (zero nested quotes)
     $sshCfgSafe = Ensure-DevSshConfig -Paths $Paths
     $sshCmd     = "ssh -F $sshCfgSafe"
 
+    $activeTransport = "ssh"
+    $tunnelInfo = $null
+    if ($perf.TransportMode -eq "tunnel") {
+        $tunnelInfo = Start-XpraSshTunnel -Ip $Ip -DisplayNum $displayNum -SshConfigPath $sshCfgSafe
+        if ($null -ne $tunnelInfo) {
+            $activeTransport = "tunnel"
+        } else {
+            Write-WarnMsg "Direct SSH StreamLocal tunnel unavailable (run '.\run-env.ps1 sync-guest' to enable); falling back to classic ssh:// transport."
+        }
+    }
+
     $buildXpraArgs = {
         param([string]$GlMode)
-        $argsList = @(
-            "attach",
-            "ssh://dev@${Ip}/${displayNum}",
-            "--ssh=$sshCmd",
+        if ($activeTransport -eq "tunnel" -and $null -ne $tunnelInfo) {
+            $argsList = @(
+                "attach",
+                ("tcp://127.0.0.1:{0}" -f $tunnelInfo.Port)
+            )
+        } else {
+            $argsList = @(
+                "attach",
+                "ssh://dev@${Ip}/${displayNum}",
+                "--ssh=$sshCmd"
+            )
+        }
+        $argsList += @(
             "--title=@title@ $titleSuffix",
             "--encoding=$encoding",
             "--opengl=$GlMode",
-            "--desktop-scaling=off",
-            "--compress=1",
-            "--min-speed=80",
-            "--min-quality=55",
+            "--desktop-scaling=$($perf.DesktopScaling)",
+            "--compress=$($perf.Compress)",
+            "--min-speed=$($perf.MinSpeed)",
+            "--quality=$($perf.Quality)",
+            "--min-quality=$($perf.MinQuality)",
+            "--auto-refresh-delay=$($perf.AutoRefreshDelay)",
             "--bandwidth-limit=0",
             $clipFlag
         )
@@ -347,10 +536,16 @@ function Connect-XpraTransport {
     try {
         $xpraArgs = & $buildXpraArgs $openglMode
         if ($ForceForeground) {
-            Write-Info "Attaching hardened Xpra 6.x window transport in foreground ($clipFlag, $speakerFlag, opengl=$openglMode, title badge '$titleSuffix')..."
-            $fgArgStr = ConvertTo-Win32ArgString -ArgList $xpraArgs
-            $fgProc = Start-Process -FilePath $xpraExe -ArgumentList $fgArgStr -NoNewWindow -Wait -PassThru
-            return [int]$fgProc.ExitCode
+            Write-Info "Attaching hardened Xpra transport in foreground (profile=$($perf.ProfileName), scaling=$($perf.DesktopScaling), transport=$activeTransport, $clipFlag, $speakerFlag, opengl=$openglMode, title badge '$titleSuffix')..."
+            try {
+                $fgArgStr = ConvertTo-Win32ArgString -ArgList $xpraArgs
+                $fgProc = Start-Process -FilePath $xpraExe -ArgumentList $fgArgStr -NoNewWindow -Wait -PassThru
+                return [int]$fgProc.ExitCode
+            } finally {
+                if ($activeTransport -eq "tunnel") {
+                    Stop-XpraTunnelProcess -DisplayNum $displayNum
+                }
+            }
         }
 
         $modesToTry = @($openglMode)
@@ -367,7 +562,7 @@ function Connect-XpraTransport {
                 Write-WarnMsg "Background Xpra client exited early with --opengl=$openglMode; retrying safely with --opengl=no..."
                 $env:XPRA_LOG_FILENAME = "xpra-{0}-{1}-nogl.log" -f $VmName, ([DateTime]::UtcNow.ToString("yyyyMMdd-HHmmss-fff"))
             } else {
-                Write-Info "Starting background hardened Xpra 6.x session ($clipFlag, $speakerFlag, opengl=$tryGl, title badge '$titleSuffix')..."
+                Write-Info "Starting background hardened Xpra session (profile=$($perf.ProfileName), scaling=$($perf.DesktopScaling), transport=$activeTransport, $clipFlag, $speakerFlag, opengl=$tryGl, title badge '$titleSuffix')..."
             }
 
             $argStr = Format-WinArgString -ArgList (& $buildXpraArgs $tryGl)
@@ -395,7 +590,7 @@ function Connect-XpraTransport {
             Set-Content -LiteralPath $XpraPidFile -Value ([string]$proc.Id) -Encoding ASCII
             Set-Content -LiteralPath $XpraFlagsFile -Value $desiredSig -Encoding ASCII
 
-            # Wait up to 3.5s (Xpra 6.5 startup/gl init takes ~2-3s) so early crashes are caught immediately
+            # Wait up to 3.5s (Xpra startup/gl init takes ~2-3s) so early crashes are caught immediately
             $exitedEarly = $false
             for ($tick = 0; $tick -lt 14; $tick++) {
                 Start-Sleep -Milliseconds 250
@@ -406,13 +601,17 @@ function Connect-XpraTransport {
             }
 
             if (-not $exitedEarly) {
-                Write-Ok "Background Xpra client running (PID $($proc.Id), opengl=$tryGl, tray icon active). You can launch more apps from this terminal."
+                Write-Ok "Background Xpra client running (PID $($proc.Id), profile=$($perf.ProfileName), transport=$activeTransport, opengl=$tryGl, tray icon active). You can launch more apps from this terminal."
                 return 0
             }
 
             $lastExit = [int]$proc.ExitCode
             Remove-Item -LiteralPath $XpraPidFile -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $XpraFlagsFile -Force -ErrorAction SilentlyContinue
+        }
+
+        if ($activeTransport -eq "tunnel") {
+            Stop-XpraTunnelProcess -DisplayNum $displayNum
         }
 
         Write-WarnMsg "Background Xpra client exited immediately (exit=$lastExit). Recent stderr ($lastErrLog):"
@@ -445,11 +644,17 @@ if ($Action -eq "detach") {
         Remove-Item -LiteralPath $XpraPidFile -Force -ErrorAction SilentlyContinue
     }
     Remove-Item -LiteralPath $XpraFlagsFile -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $XpraTunnelPidFile) {
+        Stop-XpraTunnelProcess -DisplayNum $displayNum
+        $stoppedAny = $true
+    }
     if (-not $stoppedAny) {
         try {
             $procs = Get-CimInstance Win32_Process -Filter "Name LIKE 'Xpra%.exe'" -ErrorAction SilentlyContinue
             foreach ($p in @($procs)) {
-                if ($p.CommandLine -and $p.CommandLine.Contains("ssh://dev@") -and $p.CommandLine.Contains("/${displayNum}")) {
+                if (-not $p.CommandLine) { continue }
+                $cl = [string]$p.CommandLine
+                if (($cl.Contains("ssh://dev@") -and $cl.Contains("/${displayNum}")) -or ($cl.Contains("tcp://127.0.0.1:") -and $cl.Contains("--title=@title@"))) {
                     Stop-XpraProcessTree -ProcessId ([int]$p.ProcessId)
                     $stoppedAny = $true
                 }
@@ -457,6 +662,7 @@ if ($Action -eq "detach") {
         } catch {
             # Ignore WMI errors
         }
+        Stop-XpraTunnelProcess -DisplayNum $displayNum
     }
     if ($stoppedAny) {
         Write-Ok "Detached local Windows Xpra viewer. VM apps keep running in background; run '.\app-ctl.ps1 attach' to bring windows back."

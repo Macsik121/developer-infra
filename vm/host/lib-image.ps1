@@ -254,6 +254,8 @@ function New-CloudInitSeedIso {
         "__B64_INSTALL_WATERFOX_SH__" = Read-GuestFileBase64 (Join-Path $guestRoot "bin\install-waterfox.sh")
         "__B64_SYNC_EXIT_TZ_SH__"     = Read-GuestFileBase64 (Join-Path $guestRoot "bin\sync-exit-tz.sh")
         "__B64_XPRA_SERVICE__"        = Read-GuestFileBase64 (Join-Path $guestRoot "systemd\xpra@.service")
+        "__B64_XPRA_XORG_CONF__"      = Read-GuestFileBase64 (Join-Path $guestRoot "xpra\xorg.conf")
+        "__B64_XPRA_XSERVER__"        = Read-GuestFileBase64 (Join-Path $guestRoot "bin\devinfra-xpra-xserver")
         "__B64_WF_POLICY_BALANCED__"  = Read-GuestFileBase64 (Join-Path $guestRoot "waterfox\policies.balanced.json")
         "__B64_WF_POLICY_STRICT__"    = Read-GuestFileBase64 (Join-Path $guestRoot "waterfox\policies.strict-rfp.json")
     }

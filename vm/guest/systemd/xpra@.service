@@ -1,5 +1,5 @@
 [Unit]
-Description=developer-infra Hardened Xpra 6.x Seamless Display Server (:%i)
+Description=developer-infra Hardened Xpra Seamless Display Server (:%i)
 After=default.target
 
 [Service]
@@ -9,13 +9,19 @@ Type=simple
 # user `dev` cannot weaken Xpra server flags. To opt in persistently via vmadmin:
 #   XPRA_CLIPBOARD_FLAG=--clipboard=yes
 #   XPRA_SPEAKER_FLAG=--speaker=on
+#   XPRA_XSERVER_BACKEND=auto|xdummy|xvfb
 Environment=XPRA_CLIPBOARD_FLAG=--clipboard=no
 Environment=XPRA_SPEAKER_FLAG=--speaker=off
+Environment=XPRA_XSERVER_BACKEND=auto
 EnvironmentFile=-/etc/devinfra/xpra.env
+ExecStartPre=/bin/mkdir -p %t/xpra
+ExecStartPre=-/bin/rm -f %t/xpra/devinfra-%i.sock
 ExecStart=/usr/bin/xpra start :%i \
   --daemon=no \
   --systemd-run=no \
+  --xvfb=/usr/local/bin/devinfra-xpra-xserver \
   --bind=auto \
+  --bind=%t/xpra/devinfra-%i.sock \
   --mdns=no \
   --html=off \
   ${XPRA_CLIPBOARD_FLAG} \
@@ -27,9 +33,9 @@ ExecStart=/usr/bin/xpra start :%i \
   --microphone=off \
   ${XPRA_SPEAKER_FLAG} \
   --av-sync=no \
-  --video-encoders=none \
-  --csc-modules=none \
-  --min-speed=80 \
+  --video-encoders=x264,openh264,vpx \
+  --csc-modules=libyuv,cython \
+  --min-speed=90 \
   --bandwidth-limit=0 \
   --notifications=no \
   --system-tray=no \

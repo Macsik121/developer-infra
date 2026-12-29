@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# developer-infra v3.0 — Non-Root Xorg (Xdummy) / Xvfb Launcher for Xpra
+# ==============================================================================
+# Invoked by xpra@.service via --xvfb=/usr/local/bin/devinfra-xpra-xserver.
+# Prefers non-root Xorg + dummy driver (ConstantDPI, RandR, DOUBLE-BUFFER).
+# Runs a fast (~150ms) non-root -displayfd self-test before exec; if Xorg or
+# dummy_drv.so is unavailable or cannot start headlessly, falls back cleanly
+# to Xvfb with DOUBLE-BUFFER so GUI apps never fail to start.
+# ==============================================================================
+set -euo pipefail
+
+BACKEND="${XPRA_XSERVER_BACKEND:-auto}"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+mkdir -p "$RUNTIME_DIR" 2>/dev/null || RUNTIME_DIR="/tmp"
+
+XORG_BIN="${DEVINFRA_XORG_BIN:-}"
+if [[ -z "$XORG_BIN" ]]; then
+  for cand in /usr/lib/xorg/Xorg /usr/libexec/Xorg /usr/bin/Xorg; do
+    if [[ -x "$cand" ]]; then
+      XORG_BIN="$cand"
+      break
+    fi
+  done
+fi
+
+XVFB_BIN="${DEVINFRA_XVFB_BIN:-/usr/bin/Xvfb}"
+
+has_dummy_driver() {
+  if [[ -n "${DEVINFRA_DUMMY_DRV:-}" ]]; then
+    [[ -r "$DEVINFRA_DUMMY_DRV" ]]
+    return $?
+  fi
+  [[ -r /usr/lib/xorg/modules/drivers/dummy_drv.so ]] \
+    || [[ -r /usr/lib/x86_64-linux-gnu/xorg/modules/drivers/dummy_drv.so ]]
+}
+
+probe_xorg_conf() {
+  local conf="$1"
+  [[ -r "$conf" ]] || return 1
+
+  local probe_dir probe_fifo probe_log xpid disp_out=""
+  probe_dir="$(mktemp -d "${RUNTIME_DIR}/devinfra-xorg-probe.XXXXXX")"
+  probe_fifo="${probe_dir}/displayfd"
+  probe_log="${probe_dir}/Xorg.probe.log"
+  mkfifo -m 0600 "$probe_fifo"
+
+  # Open read-write fd 3 on FIFO so writer never blocks before reader opens
+  exec 3<>"$probe_fifo"
+
+  "$XORG_BIN" \
+    -noreset \
+    -novtswitch \
+    -nolisten tcp \
+    +extension GLX \
+    +extension RANDR \
+    +extension RENDER \
+    +extension Composite \
+    +extension DOUBLE-BUFFER \
+    -logfile "$probe_log" \
+    -config "$conf" \
+    -displayfd 3 \
+    >/dev/null 2>&1 &
+  xpid=$!
+
+  if read -r -t 3 disp_out <&3 2>/dev/null; then
+    :
+  else
+    disp_out=""
+  fi
+
+  exec 3<&- 3>&- || true
+  kill -TERM "$xpid" 2>/dev/null || true
+  wait "$xpid" 2>/dev/null || true
+
+  if [[ "$disp_out" =~ ^[0-9]+$ ]]; then
+    rm -rf "$probe_dir"
+    return 0
+  fi
+
+  if [[ -s "$probe_log" ]]; then
+    echo "WARN [devinfra-xpra-xserver]: Xorg probe failed for ${conf}:" >&2
+    tail -n 10 "$probe_log" >&2 || true
+  fi
+  rm -rf "$probe_dir"
+  return 1
+}
+
+launch_xvfb() {
+  exec "$XVFB_BIN" \
+    -screen 0 3840x2160x24 \
+    +extension GLX \
+    +extension RANDR \
+    +extension RENDER \
+    +extension Composite \
+    +extension DOUBLE-BUFFER \
+    -nolisten tcp \
+    -noreset \
+    "$@"
+}
+
+if [[ "$BACKEND" == "xvfb" ]]; then
+  launch_xvfb "$@"
+fi
+
+if [[ -n "$XORG_BIN" && -x "$XORG_BIN" ]] && has_dummy_driver; then
+  XORG_LOG="${RUNTIME_DIR}/xpra-xorg.log"
+  CHOSEN_CONF=""
+
+  if [[ -n "${DEVINFRA_XORG_CONF:-}" ]]; then
+    CONF_CANDIDATES=("$DEVINFRA_XORG_CONF")
+  else
+    CONF_CANDIDATES=("/etc/devinfra/xpra-xorg.conf" "/etc/xpra/xorg.conf")
+  fi
+
+  for conf in "${CONF_CANDIDATES[@]}"; do
+    if [[ -r "$conf" ]]; then
+      if [[ "$BACKEND" == "xdummy" ]] || probe_xorg_conf "$conf"; then
+        CHOSEN_CONF="$conf"
+        break
+      fi
+    fi
+  done
+
+  if [[ -n "$CHOSEN_CONF" ]]; then
+    exec "$XORG_BIN" \
+      -noreset \
+      -novtswitch \
+      -nolisten tcp \
+      +extension GLX \
+      +extension RANDR \
+      +extension RENDER \
+      +extension Composite \
+      +extension DOUBLE-BUFFER \
+      -logfile "$XORG_LOG" \
+      -config "$CHOSEN_CONF" \
+      "$@"
+  fi
+fi
+
+echo "WARN [devinfra-xpra-xserver]: Falling back to Xvfb (Xorg/Xdummy unavailable or failed non-root probe)." >&2
+launch_xvfb "$@"
