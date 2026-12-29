@@ -6,7 +6,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("", "init", "up", "down", "status", "doctor", "shell", "exec", "console", "snap", "rollback", "sync-guest", "destroy", "help")]
+    [ValidateSet("", "init", "up", "resume", "down", "status", "doctor", "shell", "exec", "console", "snap", "rollback", "sync-guest", "destroy", "help")]
     [string]$Command = "",
 
     [Parameter(Position = 1)]
@@ -38,6 +38,7 @@ Usage:
   .\run-env.ps1 -Preflight            One-time Admin check + add user to Hyper-V Administrators
   .\run-env.ps1 init                  Download Ubuntu 24.04 Cloud Image, build seed.iso, create Gen2 VM & clean-base snapshot
   .\run-env.ps1 up                    Start VM and wait for KVP IP + SSH readiness
+  .\run-env.ps1 resume                Recover after laptop sleep/wake (clock, LAN guard, VPN, TZ, Xpra viewer)
   .\run-env.ps1 down                  Gracefully shut down VM
   .\run-env.ps1 status                Show VM state, IP, memory, and checkpoints
   .\run-env.ps1 doctor                Run fast host + guest PASS/WARN/FAIL health checks with fix hints
@@ -129,6 +130,106 @@ switch ($Command) {
         }
         Wait-VmSshReady -Ip $ip -User "dev" -KeyPath $Paths.DevKeyPath -KnownHostsPath $Paths.KnownHostsPath -TimeoutSec 120
         Write-Ok "VM '$VmName' is Running and SSH-ready at $ip."
+    }
+
+    "resume" {
+        Assert-HyperVAccess
+        Start-DevVm -VmName $VmName
+        $ip = Get-DevVmIp -VmName $VmName -TimeoutSec 120
+        if (Test-Path -LiteralPath $Paths.DevKeyPath) {
+            [void](Ensure-DevSshConfig -Paths $Paths)
+        }
+        Wait-VmSshReady -Ip $ip -User "vmadmin" -KeyPath $Paths.AdminKeyPath -KnownHostsPath $Paths.KnownHostsPath -TimeoutSec 120
+
+        $syncTzFlag = if ($Config["VPN_AUTO_SYNC_TZ"] -eq "1") { "1" } else { "0" }
+        $displayNum = ($Config["XPRA_DISPLAY"] -replace '^:', '')
+        $resumeSh = @'
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "[resume] Resyncing guest clock (chronyc)..."
+chronyc -a makestep || true
+
+echo "[resume] Reapplying DEVINFRA_VM_LAN_GUARD..."
+if [ -x /usr/local/sbin/devinfra-lan-guard.sh ]; then
+    /usr/local/sbin/devinfra-lan-guard.sh apply || true
+fi
+
+VPN_MODE=""
+for mf in /run/host-vpn/mode /run/devinfra-vpn/mode; do
+    if [ -f "$mf" ]; then
+        VPN_MODE="$(cat "$mf" 2>/dev/null || true)"
+        break
+    fi
+done
+
+VPN_CTL=""
+for cand in /usr/local/bin/vpn-ctl /usr/local/sbin/vpn-ctl; do
+    if [ -x "$cand" ]; then
+        VPN_CTL="$cand"
+        break
+    fi
+done
+if [ -z "$VPN_CTL" ] && command -v vpn-ctl >/dev/null 2>&1; then
+    VPN_CTL="$(command -v vpn-ctl)"
+fi
+
+if [ -n "$VPN_CTL" ]; then
+    if [ "$VPN_MODE" = "direct" ]; then
+        echo "[resume] ubuntu-vpn is in direct mode (skipping tunnel restart)."
+    else
+        echo "[resume] Restarting ubuntu-vpn tunnel..."
+        "$VPN_CTL" restart || true
+        if [ -x /usr/local/sbin/devinfra-lan-guard.sh ]; then
+            /usr/local/sbin/devinfra-lan-guard.sh apply || true
+        fi
+        resolvectl flush-caches 2>/dev/null || true
+    fi
+fi
+
+if [ "${SYNC_TZ:-0}" = "1" ] && [ -x /usr/local/sbin/sync-exit-tz.sh ]; then
+    echo "[resume] Syncing guest timezone to VPN exit..."
+    /usr/local/sbin/sync-exit-tz.sh || true
+fi
+
+if [ -S "/tmp/.X11-unix/X${XPRA_DISP:-100}" ] && command -v setxkbmap >/dev/null 2>&1 && command -v runuser >/dev/null 2>&1; then
+    KB_LAYOUTS="us,ru"
+    if [ -f /etc/devinfra/vm.conf ]; then
+        CONF_KB="$(grep -E '^VM_KEYBOARD_LAYOUTS=' /etc/devinfra/vm.conf | tail -n1 | cut -d= -f2- | tr -d "\"'\r" || true)"
+        if [ -n "$CONF_KB" ]; then
+            KB_LAYOUTS="$CONF_KB"
+        fi
+    fi
+    runuser -u dev -- env "DISPLAY=:${XPRA_DISP:-100}" setxkbmap -layout "$KB_LAYOUTS" -option grp:alt_shift_toggle >/dev/null 2>&1 || true
+fi
+'@
+        $resumeB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($resumeSh.Replace("`r`n", "`n")))
+        Write-Info "Recovering guest clock, LAN guard, and VPN tunnel on '$VmName' ($ip)..."
+        $rc = Invoke-VmSsh -Ip $ip -User "vmadmin" -KeyPath $Paths.AdminKeyPath -KnownHostsPath $Paths.KnownHostsPath `
+            -RemoteCommand "sudo SYNC_TZ='$syncTzFlag' XPRA_DISP='$displayNum' python3 -c 'import base64,subprocess,sys; sys.exit(subprocess.run([sys.argv[2]], input=base64.b64decode(sys.argv[1])).returncode)' '$resumeB64' bash"
+        if ($rc -ne 0) {
+            Write-WarnMsg "Guest resume routine returned exit=$rc. Run '.\run-env.ps1 doctor' to inspect state."
+        }
+
+        $xpraPidFile   = Join-Path $Paths.DataDir ("xpra-{0}.pid" -f $VmName)
+        $xpraFlagsFile = Join-Path $Paths.DataDir ("xpra-{0}.flags" -f $VmName)
+        if ((Test-Path -LiteralPath $xpraPidFile) -or (Test-Path -LiteralPath $xpraFlagsFile)) {
+            $reattachArgs = @()
+            if (Test-Path -LiteralPath $xpraFlagsFile) {
+                $sigRaw = ([string](Get-Content -LiteralPath $xpraFlagsFile -ErrorAction SilentlyContinue | Select-Object -First 1)).Trim()
+                $sigParts = $sigRaw.Split([char[]]@('|'))
+                if ($sigParts.Count -ge 4) {
+                    if ($sigParts[2] -eq "--clipboard=yes") { $reattachArgs += "-Clipboard" }
+                    if ($sigParts[3] -eq "--speaker=on")    { $reattachArgs += "-Audio" }
+                }
+            }
+            Write-Info "Re-attaching local Xpra viewer after sleep/wake..."
+            & (Join-Path $RepoRoot "app-ctl.ps1") detach
+            & (Join-Path $RepoRoot "app-ctl.ps1") attach @reattachArgs
+        } else {
+            Write-Info "No previous local Xpra viewer session to re-attach (launch apps via .\app-ctl.ps1)."
+        }
+        Write-Ok "Resume completed for VM '$VmName' ($ip)."
     }
 
     "down" {
@@ -236,6 +337,17 @@ switch ($Command) {
             Write-Host ""
             Write-Host ("Doctor summary: PASS={0} WARN={1} FAIL={2}" -f $script:docPass, $script:docWarn, $script:docFail) -ForegroundColor Red
             exit 1
+        }
+
+        try {
+            $gsi = Get-VMIntegrationService -VMName $VmName -Name "Guest Service Interface" -ErrorAction SilentlyContinue
+            if ($gsi -and $gsi.Enabled) {
+                & $emitCheck "WARN" "host.hv-guest-svc" "Unused Hyper-V 'Guest Service Interface' is Enabled (extra host<->guest channel)" ".\run-env.ps1 sync-guest"
+            } else {
+                & $emitCheck "PASS" "host.hv-guest-svc" "Unused Hyper-V 'Guest Service Interface' is Disabled (minimal host<->guest surface)"
+            }
+        } catch {
+            & $emitCheck "WARN" "host.hv-guest-svc" "Could not query Hyper-V Guest Service Interface: $($_.Exception.Message)" ""
         }
 
         if ($vm.State -ne "Running") {
@@ -401,7 +513,7 @@ if chr_res.returncode == 0:
         offset = float(m.group(1))
         direction = m.group(2)
         if offset >= 5.0:
-            emit("WARN", "guest.clock", f"Clock drift {offset:.3f}s {direction} (can break TLS/VPN after host sleep)", ".\\run-env.ps1 shell -Admin -> sudo chronyc -a makestep")
+            emit("WARN", "guest.clock", f"Clock drift {offset:.3f}s {direction} (can break TLS/VPN after host sleep)", ".\\run-env.ps1 resume")
         else:
             emit("PASS", "guest.clock", f"chrony synced (offset {offset:.4f}s {direction})")
     else:
@@ -470,6 +582,28 @@ if not missing_bins:
     emit("PASS", "guest.scripts", f"All {len(expected_bins)} v3.0 guest scripts present and executable")
 else:
     emit("WARN", "guest.scripts", "Missing/non-exec guest scripts: " + ", ".join(missing_bins), ".\\run-env.ps1 sync-guest")
+
+# 8. IPv6 leak hardening (non-loopback NICs disabled by default)
+ipv6_want = vm_conf_vals.get("VM_DISABLE_IPV6", "1")
+ipv6_def_p = pathlib.Path("/proc/sys/net/ipv6/conf/default/disable_ipv6")
+ipv6_all_p = pathlib.Path("/proc/sys/net/ipv6/conf/all/disable_ipv6")
+ipv6_lo_p  = pathlib.Path("/proc/sys/net/ipv6/conf/lo/disable_ipv6")
+ipv6_def = ipv6_def_p.read_text(errors="ignore").strip() if ipv6_def_p.is_file() else ""
+ipv6_all = ipv6_all_p.read_text(errors="ignore").strip() if ipv6_all_p.is_file() else ""
+ipv6_lo  = ipv6_lo_p.read_text(errors="ignore").strip() if ipv6_lo_p.is_file() else ""
+if ipv6_want == "0":
+    emit("WARN", "guest.ipv6", f"IPv6 hardening disabled by VM_DISABLE_IPV6=0 (all={ipv6_all}, default={ipv6_def})", "Set VM_DISABLE_IPV6=1 in devvm.env and run .\\run-env.ps1 sync-guest")
+elif ipv6_def == "1" and ipv6_all == "1":
+    emit("PASS", "guest.ipv6", f"Non-loopback IPv6 disabled (all=1, default=1, lo={ipv6_lo or '?'})")
+else:
+    emit("WARN", "guest.ipv6", f"IPv6 still enabled on non-loopback NICs (all={ipv6_all or '?'}, default={ipv6_def or '?'})", ".\\run-env.ps1 sync-guest")
+
+# 9. Keyboard layout tooling (us,ru Alt+Shift toggle on Xpra)
+kb_layouts = vm_conf_vals.get("VM_KEYBOARD_LAYOUTS", "us,ru")
+if shutil.which("setxkbmap"):
+    emit("PASS", "guest.keyboard", f"setxkbmap installed (configured layouts='{kb_layouts}', toggle=Alt+Shift)")
+else:
+    emit("WARN", "guest.keyboard", f"setxkbmap missing (cannot switch '{kb_layouts}' layouts in Xpra)", ".\\run-env.ps1 sync-guest")
 '@
         $pyDocB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($pyDoc.Replace("`r`n", "`n")))
         $ssh = (Get-Command ssh.exe).Source
@@ -597,6 +731,11 @@ os.execvp("/bin/bash", ["bash", "-lc", cmd])
 
     "sync-guest" {
         Assert-HyperVAccess
+        try {
+            Disable-VMIntegrationService -VMName $VmName -Name "Guest Service Interface" -ErrorAction SilentlyContinue
+        } catch {
+            # Non-fatal if already disabled or unsupported
+        }
         Start-DevVm -VmName $VmName
         $ip = Get-DevVmIp -VmName $VmName -TimeoutSec 90
         Wait-VmSshReady -Ip $ip -User "vmadmin" -KeyPath $Paths.AdminKeyPath -KnownHostsPath $Paths.KnownHostsPath -TimeoutSec 120
@@ -661,6 +800,10 @@ if not sys_xpra_env.exists():
     os.chmod(sys_xpra_env, 0o644)
     print(f"CREATED {sys_xpra_env} ({clip_flag}, --speaker=off)")
 
+disable_ipv6 = sys.argv[2] if len(sys.argv) > 2 else "1"
+kb_layouts = sys.argv[3] if len(sys.argv) > 3 else "us,ru"
+disp = sys.argv[4] if len(sys.argv) > 4 else "100"
+
 perf_sysctl = pathlib.Path("/etc/sysctl.d/90-devinfra-perf.conf")
 perf_sysctl.parent.mkdir(parents=True, exist_ok=True)
 perf_sysctl.write_text(
@@ -672,6 +815,25 @@ perf_sysctl.write_text(
 )
 os.chown(perf_sysctl, 0, 0)
 os.chmod(perf_sysctl, 0o644)
+
+ipv6_sysctl = pathlib.Path("/etc/sysctl.d/91-devinfra-ipv6.conf")
+if disable_ipv6 == "1":
+    ipv6_sysctl.write_text(
+        "# Disable IPv6 on external/virtual NICs to reduce dual-stack leak surface (keep lo ::1)\n"
+        "net.ipv6.conf.all.disable_ipv6=1\n"
+        "net.ipv6.conf.default.disable_ipv6=1\n"
+        "net.ipv6.conf.lo.disable_ipv6=0\n"
+    )
+    os.chown(ipv6_sysctl, 0, 0)
+    os.chmod(ipv6_sysctl, 0o644)
+    print("CONFIGURED_IPV6_HARDENING disabled=1 (lo=0)")
+else:
+    if ipv6_sysctl.exists():
+        ipv6_sysctl.unlink()
+    subprocess.run(["sysctl", "-w", "net.ipv6.conf.all.disable_ipv6=0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    subprocess.run(["sysctl", "-w", "net.ipv6.conf.default.disable_ipv6=0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    print("CONFIGURED_IPV6_HARDENING disabled=0")
+
 subprocess.run(["sysctl", "--system"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 subprocess.run(
     ["systemctl", "disable", "--now",
@@ -684,15 +846,34 @@ subprocess.run(["/usr/local/sbin/devinfra-lan-guard.sh", "apply"], check=True)
 wf_preset = "balanced"
 bootstrap_proxy = ""
 vm_conf = pathlib.Path("/etc/devinfra/vm.conf")
-if vm_conf.is_file():
-    for raw in vm_conf.read_text(errors="ignore").splitlines():
-        s = raw.strip()
-        if s.startswith("WATERFOX_PRIVACY_PRESET="):
-            cand = s.split("=", 1)[1].strip().strip('"').strip("'")
-            if cand in ("balanced", "strict-rfp"):
-                wf_preset = cand
-        elif s.startswith("VM_BOOTSTRAP_PROXY="):
-            bootstrap_proxy = s.split("=", 1)[1].strip().strip('"').strip("'")
+vm_conf_lines = vm_conf.read_text(errors="ignore").splitlines() if vm_conf.is_file() else []
+updated_keys = {"VM_DISABLE_IPV6": disable_ipv6, "VM_KEYBOARD_LAYOUTS": kb_layouts}
+seen_keys = set()
+new_conf_lines = []
+for raw in vm_conf_lines:
+    s = raw.strip()
+    if s.startswith("WATERFOX_PRIVACY_PRESET="):
+        cand = s.split("=", 1)[1].strip().strip('"').strip("'")
+        if cand in ("balanced", "strict-rfp"):
+            wf_preset = cand
+    elif s.startswith("VM_BOOTSTRAP_PROXY="):
+        bootstrap_proxy = s.split("=", 1)[1].strip().strip('"').strip("'")
+    replaced = False
+    for uk, uv in updated_keys.items():
+        if s.startswith(uk + "="):
+            new_conf_lines.append(f"{uk}={uv}")
+            seen_keys.add(uk)
+            replaced = True
+            break
+    if not replaced:
+        new_conf_lines.append(raw)
+for uk, uv in updated_keys.items():
+    if uk not in seen_keys:
+        new_conf_lines.append(f"{uk}={uv}")
+vm_conf.parent.mkdir(parents=True, exist_ok=True)
+vm_conf.write_text("\n".join(new_conf_lines).rstrip() + "\n")
+os.chown(vm_conf, 0, 0)
+os.chmod(vm_conf, 0o644)
 if pathlib.Path("/usr/local/sbin/install-waterfox.sh").is_file():
     subprocess.run(["/usr/local/sbin/install-waterfox.sh", "--apply-policy", wf_preset], check=False)
 try:
@@ -789,6 +970,8 @@ try:
         need_pkgs.append("xdg-utils")
     if not shutil.which("zenity"):
         need_pkgs.append("zenity")
+    if not shutil.which("setxkbmap"):
+        need_pkgs.append("x11-xkb-utils")
     if need_pkgs:
         env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
         if bootstrap_proxy:
@@ -803,10 +986,10 @@ try:
             env=env, check=False,
         )
         if inst_res.returncode == 0:
-            print("INSTALLED_DEFAULT_BROWSER_DEPS " + " ".join(need_pkgs))
+            print("INSTALLED_GUEST_DEPS " + " ".join(need_pkgs))
         else:
             print(
-                "WARN: failed to install default browser deps ("
+                "WARN: failed to install guest deps ("
                 + " ".join(need_pkgs)
                 + f", exit={inst_res.returncode}). Install manually via vmadmin after VPN is up."
             )
@@ -830,14 +1013,24 @@ try:
                  "systemctl", "--user", "enable", "--now", "gnome-keyring-daemon.socket"],
                 check=False,
             )
+        if kb_layouts and shutil.which("setxkbmap") and pathlib.Path(f"/tmp/.X11-unix/X{disp}").is_socket():
+            subprocess.run(
+                ["runuser", "-u", "dev", "--", "env", f"DISPLAY=:{disp}",
+                 "setxkbmap", "-layout", kb_layouts, "-option", "grp:alt_shift_toggle"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            print(f"CONFIGURED_KEYBOARD_LAYOUTS {kb_layouts} (grp:alt_shift_toggle)")
 except KeyError:
     pass
 print("SYNC_GUEST_OK")
 '@
+        $disableIpv6 = if ($Config.ContainsKey("VM_DISABLE_IPV6") -and $Config["VM_DISABLE_IPV6"] -eq "0") { "0" } else { "1" }
+        $kbLayouts   = if ($Config.ContainsKey("VM_KEYBOARD_LAYOUTS") -and ($Config["VM_KEYBOARD_LAYOUTS"].Trim() -match '^[A-Za-z0-9,_+-]{1,64}$')) { $Config["VM_KEYBOARD_LAYOUTS"].Trim() } else { "us,ru" }
+        $displayNum  = ($Config["XPRA_DISPLAY"] -replace '^:', '')
         $pyB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($pySync.Replace("`r`n", "`n")))
-        Write-Info "Syncing vm/guest scripts & systemd units into VM '$VmName' ($ip)..."
+        Write-Info "Syncing vm/guest scripts, hardening, and systemd units into VM '$VmName' ($ip)..."
         $rc = Invoke-VmSsh -Ip $ip -User "vmadmin" -KeyPath $Paths.AdminKeyPath -KnownHostsPath $Paths.KnownHostsPath `
-            -RemoteCommand "sudo python3 -c 'import base64,sys; exec(base64.b64decode(sys.argv[1]))' '$pyB64'" `
+            -RemoteCommand "sudo python3 -c 'import base64,sys; exec(base64.b64decode(sys.argv[1]))' '$pyB64' '$disableIpv6' '$kbLayouts' '$displayNum'" `
             -StdinText ($payloadJson + "`n")
         if ($rc -ne 0) {
             throw "sync-guest failed (exit=$rc)."

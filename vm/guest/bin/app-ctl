@@ -176,6 +176,23 @@ resolve_custom_app() {
   return 0
 }
 
+ensure_keyboard_layouts() {
+  command -v setxkbmap >/dev/null 2>&1 || return 0
+  local layouts="us,ru"
+  if [[ -r /etc/devinfra/vm.conf ]]; then
+    local parsed
+    parsed="$(awk -F= '/^[[:space:]]*VM_KEYBOARD_LAYOUTS[[:space:]]*=/ {sub(/^[^=]*=/, ""); gsub(/[[:space:]"\x27]/, ""); print; exit}' /etc/devinfra/vm.conf 2>/dev/null || true)"
+    if [[ "$parsed" =~ ^[a-z0-9,_-]{2,32}$ ]]; then
+      layouts="$parsed"
+    fi
+  fi
+  local cur=""
+  cur="$(DISPLAY="${DISPLAY_TARGET}" setxkbmap -query 2>/dev/null | awk '/^layout:/ {print $2; exit}' || true)"
+  if [[ "$cur" != "$layouts" ]]; then
+    DISPLAY="${DISPLAY_TARGET}" setxkbmap -layout "$layouts" -option grp:alt_shift_toggle >/dev/null 2>&1 || true
+  fi
+}
+
 ensure_transport_ready() {
   case "$GUI_TRANSPORT" in
     xpra)
@@ -191,11 +208,13 @@ ensure_transport_ready() {
       local i
       for i in $(seq 1 60); do
         if [[ -S "$sock" ]] && xpra list 2>/dev/null | grep -Eq "LIVE session at :${XPRA_DISPLAY_NUM}([^0-9]|$)"; then
+          ensure_keyboard_layouts
           return 0
         fi
         sleep 0.25
       done
       if [[ -S "$sock" ]]; then
+        ensure_keyboard_layouts
         return 0
       fi
       echo "ERROR: Xpra display :${XPRA_DISPLAY_NUM} did not become LIVE within 15s." >&2

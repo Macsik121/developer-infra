@@ -238,6 +238,8 @@ function New-CloudInitSeedIso {
         "__DEV_SSH_PUBKEY__"          = $devPub
         "__VM_ZRAM_SIZE_MB__"         = [string]$Config["VM_ZRAM_SIZE_MB"]
         "__VM_BLOCK_HOST_LAN__"       = [string]$Config["VM_BLOCK_HOST_LAN"]
+        "__VM_DISABLE_IPV6__"         = [string]$Config["VM_DISABLE_IPV6"]
+        "__VM_KEYBOARD_LAYOUTS__"     = [string]$Config["VM_KEYBOARD_LAYOUTS"]
         "__VM_BOOTSTRAP_PROXY__"      = [string]$Config["VM_BOOTSTRAP_PROXY"]
         "__WATERFOX_PRIVACY_PRESET__" = [string]$Config["WATERFOX_PRIVACY_PRESET"]
         "__WATERFOX_DOWNLOAD_URL__"   = [string]$Config["WATERFOX_DOWNLOAD_URL"]

@@ -1,8 +1,8 @@
 # Паспорт проекта `developer-infra`
 
-- **Версия паспорта:** 1.2 (финальный базовый паспорт Stage 1; синхронизирован с `ADR-001` и `SPEC-v3`)
-- **Статус:** Зафиксирован как опорный baseline (Stage 1 `lite` доводится до зрелости; Stage 2 `full` / `L0–L5` будет формализован в `ADR-002`)
-- **Дата фиксации:** 2026-12-22
+- **Версия паспорта:** 1.3 (актуализирован по завершении Фазы A Stage 1 `lite`; синхронизирован с `ADR-001` и `SPEC-v3`)
+- **Статус:** Stage 1 `lite` (Фаза A) завершён и покрыт автотестами + CI; следующий архитектурный этап — Stage 2 `full` / `L0–L5` (`ADR-002`)
+- **Дата фиксации:** 2026-12-26
 - **Приоритет позиционирования:** **Публичный Open-Source продукт** (первичный фокус) с естественной кастомизацией под личный рабочий инструмент через внешний слой плагинов и сильной инженерной документацией.
 - **Связанные документы:**
   - [`docs/ADR-001-hyperv-vm-first.md`](./ADR-001-hyperv-vm-first.md) *(архитектура Stage 1; заметки о Stage 2 будут заменены `ADR-002`)*
@@ -89,7 +89,7 @@
 
 ### `OBJ-6` · Надёжность, восстанавливаемость и Day-2 эксплуатация
 - **Цель:** Свести к минимуму риск потери данных и время восстановления после неудачного обновления, поломки пакета или сетевого сбоя.
-- **Механизм:** Опорные Hyper-V чекпоинты (`clean-base`, `dev-base-clean`) для отката за секунды; отделение данных и секретов от ОС на постоянном диске `data.vhdx` (`/workspace`); политика **Zero-Secret** в Git и образах; сбор диагностики (`diag-env.ps1` уже реализован; единый `doctor` и `update-guest` в плане доводки Stage 1), автотесты (`tests/test_vm_infra.py`) и верифицированная сборка релизов (`CRC32`).
+- **Механизм:** Опорные Hyper-V чекпоинты (`clean-base`, `ready-stage1`) для отката за секунды; отделение данных и секретов от ОС на постоянном диске `data.vhdx` (`/workspace`) в Stage 2; политика **Zero-Secret** в Git и образах; единый health-check `doctor`, восстановление после сна `resume`, обновление живой ВМ `sync-guest`, сбор редактированной диагностики (`diag-env.ps1`), автотесты (`tests/test_vm_infra.py`, GitHub Actions CI) и верифицированная сборка релизов (`CRC32`).
 - **Критерий успеха:** Любой сбой ОС лечится откатом чекпоинта или пересборкой `os.vhdx` без потери кода и конфигов; диагностика за секунды показывает состояние сети, VPN, GUI и хранилища.
 
 ### `OBJ-7` · Открытость комьюнити, поддерживаемость и эволюционная переносимость
@@ -128,12 +128,12 @@
 
 ## 6. Матрица покрытия целей по этапам зрелости
 
-| Цель | `Stage 1 · lite` — уже реализовано (`V3`) | `Stage 1 · lite` — доводка (Фаза A) | `Stage 2 · full` + `L0–L5` (`ADR-002`) |
+| Цель | `Stage 1 · lite` — реализовано (`V2/V3`) | `Stage 1 · lite` — опционально позже | `Stage 2 · full` + `L0–L5` (`ADR-002`) |
 | :--- | :--- | :--- | :--- |
-| **`OBJ-1` Изоляция** | Hyper-V Gen2, `dev`/`vmadmin`, `LAN_GUARD` (`mangle`), `file-ctl.ps1` | — | + аппаратный `vpn-gw` (защита даже от `root`/Docker/LPE), раздельные ВМ `surf`/`dev`/`lab` |
-| **`OBJ-2` Системный VPN** | `ubuntu-vpn` внутри ВМ, `vpn-ctl.ps1`, `sync-exit-tz.sh` | Авто-детект `host-vpn`/`devinfra-vpn`, готовность к `locale-sync` | + прозрачный шлюз `vpn-gw`, `TCPMSS` + `Docker MTU 1280`, сменный контракт провайдера `L1` |
-| **`OBJ-3` Приватность и Real-OS** | Waterfox (`balanced` / `strict-rfp`), `sync-exit-tz.sh`, базовые шрифты | Раскладка `us,ru` и расширенные шрифты | + устранение артефактов Cloud Image в `workstation-base`, отдельная `devinfra-surf` |
-| **`OBJ-4` Плавный UX** | Xpra 6.x (`noprobe`, ASCII cache), `--clipboard=no` по умолчанию + opt-in `-Clipboard` (`CLIPBOARD` + `fix-clipboard`), `file-ctl.ps1` | Тюнинг плавности Xpra, полировка `file-ctl.ps1`, `resume` после сна, ярлыки | + `workstation-base` (AppArmor, `inotify`, keyring, Zero-Snap) + **2 режима IDE (`Remote-SSH` и `In-VM GUI`)** |
+| **`OBJ-1` Изоляция** | Hyper-V Gen2, `dev`/`vmadmin`, `LAN_GUARD` (`mangle`), отключение IPv6 на внешних NIC (`VM_DISABLE_IPV6=1`), отключение Hyper-V `Guest Service Interface`, `file-ctl.ps1` | — | + аппаратный `vpn-gw` (защита даже от `root`/Docker/LPE), раздельные ВМ `surf`/`dev`/`lab` |
+| **`OBJ-2` Системный VPN** | `ubuntu-vpn` внутри ВМ, `vpn-ctl.ps1`, `sync-exit-tz.sh`, авто-детект `host-vpn`/`devinfra-vpn`, восстановление туннеля в `resume` | Интеграция `locale-sync` (после релиза в `ubuntu-vpn`) | + прозрачный шлюз `vpn-gw`, `TCPMSS` + `Docker MTU 1280`, сменный контракт провайдера `L1` |
+| **`OBJ-3` Приватность и Real-OS** | Waterfox (`balanced` / `strict-rfp`), `sync-exit-tz.sh`, раскладка `us,ru` (`Alt+Shift`, `setxkbmap`), базовые шрифты + `fonts-noto-color-emoji` | — | + устранение артефактов Cloud Image в `workstation-base`, отдельная `devinfra-surf` |
+| **`OBJ-4` Плавный UX** | Xpra 6.x (`noprobe`, ASCII cache, `min-speed=80`, `compress=1`), `--clipboard=no` по умолчанию + opt-in `-Clipboard` (`CLIPBOARD` + `fix-clipboard`), `file-ctl.ps1`, `run-env.ps1 exec` / `resume`, браузер по умолчанию Waterfox + VPN-guard | Ярлыки Windows Start Menu / Desktop | + `workstation-base` (AppArmor, `inotify`, keyring, Zero-Snap) + **2 режима IDE (`Remote-SSH` и `In-VM GUI`)** |
 | **`OBJ-5` Ядро `L0–L3` + Плагины** | Ядро `L0–L1` в одномашинном режиме | — | Универсальное ядро `L0–L3` (`01-dev-base`) + внешний слой `examples/stacks/` (`OmniRoute+Claude`, `Antigravity` и др.) |
-| **`OBJ-6` Надёжность** | Чекпоинты (`snap`/`rollback`), `diag-env.ps1`, тесты, CRC32-релизы | Единый `doctor`, `update-guest` (обновление живой ВМ) | + `data.vhdx` (`/workspace`), бэкап `secrets-local`, чекпоинт после `L3` |
-| **`OBJ-7` Open-Source и рост** | `ADR-001`, `SPEC-v3`, `PROJECT-PASSPORT.md`, чистый `vm/guest/` | Уборка legacy Docker-файлов, расширение тестов, актуализация `README` | + `ADR-002`, публичные гайды контрибьютора, эволюционный `KVM`-драйвер после стабилизации `Stage 2` |
+| **`OBJ-6` Надёжность** | Чекпоинты (`snap`/`rollback`), единый `doctor`, `sync-guest`, `resume`, `diag-env.ps1`, автотесты + GitHub CI, CRC32-релизы | — | + `data.vhdx` (`/workspace`), бэкап `secrets-local`, чекпоинт после `L3` |
+| **`OBJ-7` Open-Source и рост** | `ADR-001`, `SPEC-v3`, `PROJECT-PASSPORT.md`, чистый `vm/guest/`, архивация legacy Docker в `archive/`, актуальный `README.md`, зелёный GitHub Actions CI | — | + `ADR-002`, публичные гайды контрибьютора, эволюционный `KVM`-драйвер после стабилизации `Stage 2` |

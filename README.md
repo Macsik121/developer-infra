@@ -33,7 +33,7 @@
    - **Компаньон `ubuntu-vpn` (sing-box TUN + kill-switch):** клонируется с GitHub внутрь VM (не хранится в этом репозитории). Весь трафик и DNS уходят строго в VPN-туннель; при смене ноды автоматически синхронизируется часовой пояс VM (`sync-exit-tz.sh`).
    - **Независимый `DEVINFRA_VM_LAN_GUARD` (`iptables` в таблице `mangle`, позиция 1):** блокирует доступ из VM к домашней локальной сети (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`), оставляя только DHCP, SSH строго до шлюза Hyper-V Default Switch и помеченный VPN-трафик (`fwmark 0xff`).
    - **Zero-Secret Provisioning:** ни `devvm.env`, ни `cloud-init` / `seed.iso`, ни базовый чекпоинт `clean-base` никогда не содержат VPN-подписок, ключей или паролей.
-   - **Харденинг Xpra и Waterfox:** буфер обмена, передача файлов, печать, веб-камера, микрофон, звук и автооткрытие URL на хосте отключены по умолчанию (буфер обмена включается осознанно опцией). Waterfox работает с enterprise-политиками `policies.json` (`balanced` или `strict-rfp`: телеметрия, DoH и WebRTC-утечки заблокированы).
+   - **Харденинг периметра, Xpra и Waterfox:** буфер обмена, передача файлов, печать, веб-камера, микрофон, звук и автооткрытие URL на хосте отключены по умолчанию (буфер обмена включается осознанно опцией); неиспользуемый канал Hyper-V `Guest Service Interface` отключён; IPv6 на внешних интерфейсах VM отключён по умолчанию (`VM_DISABLE_IPV6=1`, `lo ::1` сохранён); раскладка `us,ru` (`Alt+Shift`, `VM_KEYBOARD_LAYOUTS`) и шрифты (включая emoji) настраиваются автоматически. Waterfox работает с enterprise-политиками `policies.json` (`balanced` или `strict-rfp`: телеметрия, DoH и WebRTC-утечки заблокированы).
 
 ### Схема архитектуры
 
@@ -101,7 +101,7 @@ flowchart TB
 ```text
 developer-infra/
 ├── devvm.env.example              # Несекретный шаблон конфигурации VM
-├── run-env.ps1                    # Жизненный цикл VM (Preflight, init, up, down, status, doctor, shell, exec, console, snap, rollback, sync-guest, destroy)
+├── run-env.ps1                    # Жизненный цикл VM (Preflight, init, up, resume, down, status, doctor, shell, exec, console, snap, rollback, sync-guest, destroy)
 ├── app-ctl.ps1                    # Бесшовные GUI-окна Xpra (waterfox, terminal, apps, run, restart, logs, fix-clipboard, policy, attach, detach, stop)
 ├── file-ctl.ps1                   # Интерактивный перенос файлов и папок Windows <-> VM (ASCII-стейджинг, без граблей scp)
 ├── vpn-ctl.ps1                    # Управление ubuntu-vpn и часовым поясом внутри VM (через vmadmin)
@@ -166,6 +166,7 @@ Copy-Item devvm.env.example devvm.env
 
 ```powershell
 .\run-env.ps1 up                  # Запустить VM и дождаться готовности SSH (IP определяется автоматически через KVP)
+.\run-env.ps1 resume              # Восстановить VM после сна ноутбука (часы chrony, LAN Guard, VPN, TZ, Xpra viewer)
 .\run-env.ps1 down                # Корректно выключить VM
 .\run-env.ps1 status              # Показать статус VM, текущий IP, выделенную RAM и список чекпоинтов
 .\run-env.ps1 doctor              # Быстрая проверка здоровья хоста и VM ([PASS]/[WARN]/[FAIL] + команды починки)
@@ -319,7 +320,7 @@ sudo /usr/local/sbin/devinfra-app-install.sh remove telegram --purge
 # Накатить обновлённые скрипты, браузер по умолчанию и systemd-юниты из vm/guest/ в уже работающую VM одной командой
 .\run-env.ps1 sync-guest
 
-# Быстрый светофор [PASS]/[WARN]/[FAIL] по хосту и гостю (Hyper-V, Xpra, LAN Guard, default browser, часы, диск, VPN)
+# Быстрый светофор [PASS]/[WARN]/[FAIL] по хосту и гостю (Hyper-V, Guest Service Interface, Xpra, LAN Guard, IPv6, раскладка, default browser, часы, диск, VPN)
 .\run-env.ps1 doctor
 
 # Снять чистый офлайн-чекпоинт (VM корректно выключается -> снимок -> можно запускать снова)

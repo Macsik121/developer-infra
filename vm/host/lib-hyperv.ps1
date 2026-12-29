@@ -195,7 +195,8 @@ function New-DevHyperVGuest {
            -AutomaticStopAction ShutDown `
            -CheckpointType Production
 
-    Enable-VMIntegrationService -VMName $vmName -Name "Guest Service Interface" -ErrorAction SilentlyContinue
+    # Minimize host<->guest Hyper-V Integration surface (explicit SSH file-ctl.ps1 replaces Copy-VMFile)
+    Disable-VMIntegrationService -VMName $vmName -Name "Guest Service Interface" -ErrorAction SilentlyContinue
     Write-Ok "Hyper-V Gen2 VM '$vmName' created (SecureBoot=MicrosoftUEFICertificateAuthority, DynamicRAM=$($Config['VM_RAM_MIN_MB'])-$($Config['VM_RAM_MAX_MB'])MB)."
 }
 

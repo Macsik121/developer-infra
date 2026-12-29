@@ -181,7 +181,9 @@ function Get-DevVmConfig {
     if ([string]::IsNullOrWhiteSpace($cfg["WATERFOX_PRIVACY_PRESET"])) { $cfg["WATERFOX_PRIVACY_PRESET"] = "balanced" }
     if ([string]::IsNullOrWhiteSpace($cfg["WATERFOX_DEFAULT_PROFILE"])) { $cfg["WATERFOX_DEFAULT_PROFILE"] = "default" }
     if ([string]::IsNullOrWhiteSpace($cfg["VM_BLOCK_HOST_LAN"])) { $cfg["VM_BLOCK_HOST_LAN"] = "1" }
+    if ([string]::IsNullOrWhiteSpace($cfg["VM_DISABLE_IPV6"])) { $cfg["VM_DISABLE_IPV6"] = "1" }
     if ([string]::IsNullOrWhiteSpace($cfg["VPN_AUTO_SYNC_TZ"])) { $cfg["VPN_AUTO_SYNC_TZ"] = "1" }
+    if ([string]::IsNullOrWhiteSpace($cfg["VM_KEYBOARD_LAYOUTS"])) { $cfg["VM_KEYBOARD_LAYOUTS"] = "us,ru" }
 
     $resolvedDir = Expand-HostPath $cfg["VM_DATA_DIR"]
     $dataDirSource = if ($explicitDataDir) { "devvm.env" } else { "default" }

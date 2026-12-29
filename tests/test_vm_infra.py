@@ -144,6 +144,8 @@ class TestVmInfraV2(unittest.TestCase):
             "UBUNTU_CLOUDIMG_URL",
             "UBUNTU_CLOUDIMG_SHA256_URL",
             "VM_BLOCK_HOST_LAN",
+            "VM_DISABLE_IPV6",
+            "VM_KEYBOARD_LAYOUTS",
             "VM_BOOTSTRAP_PROXY",
             "UBUNTU_VPN_REPO",
             "UBUNTU_VPN_BRANCH",
@@ -164,6 +166,8 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertEqual(parsed["VM_RAM_MAX_MB"], "6144")
         self.assertEqual(parsed["VM_RAM_BUFFER_PCT"], "25")
         self.assertEqual(parsed["VM_ZRAM_SIZE_MB"], "2048")
+        self.assertEqual(parsed["VM_DISABLE_IPV6"], "1")
+        self.assertEqual(parsed["VM_KEYBOARD_LAYOUTS"], "us,ru")
         self.assertEqual(parsed["XPRA_OPENGL"], "noprobe")
 
         for forbidden in ("VPN_SUB_URL", "VPN_SUBSCRIPTION_URL", "VLESS://", "TROJAN://", "CLASH_SECRET", "PRIVATE KEY"):
@@ -192,9 +196,15 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("libsecret-tools", ud)
         self.assertIn("Default_keyring.keyring", ud)
         self.assertIn("/etc/sysctl.d/90-devinfra-perf.conf", ud)
+        self.assertIn("/etc/sysctl.d/91-devinfra-ipv6.conf", ud)
+        self.assertIn("net.ipv6.conf.lo.disable_ipv6=0", ud)
+        self.assertIn("VM_DISABLE_IPV6=__VM_DISABLE_IPV6__", ud)
+        self.assertIn("VM_KEYBOARD_LAYOUTS=__VM_KEYBOARD_LAYOUTS__", ud)
         self.assertIn("vm.swappiness=15", ud)
         self.assertIn("- xdg-utils", ud)
         self.assertIn("- zenity", ud)
+        self.assertIn("- x11-xkb-utils", ud)
+        self.assertIn("- fonts-noto-color-emoji", ud)
         self.assertIn("/usr/local/bin/devinfra-open-url", ud)
         self.assertIn("/usr/share/applications/devinfra-waterfox-guard.desktop", ud)
         self.assertIn("/etc/xdg/mimeapps.list", ud)
@@ -385,6 +395,8 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("OPENED_TAB", guest_appctl)
         self.assertIn("DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS}", guest_appctl)
         self.assertIn("Could not open new tab in running Waterfox", guest_appctl)
+        self.assertIn("ensure_keyboard_layouts", guest_appctl)
+        self.assertIn("grp:alt_shift_toggle", guest_appctl)
         self.assertNotIn('"--no-remote"', guest_appctl)
         for sub in ("launch|run", "restart", "logs", "apps", "list", "stop", "stop-all", "clients"):
             self.assertIn(f"{sub})", guest_appctl)
@@ -404,22 +416,33 @@ class TestVmInfraV2(unittest.TestCase):
             self.assertIn(f"{sub})", app_inst)
 
         run_ps1 = (REPO_ROOT / "run-env.ps1").read_text(encoding="utf-8")
+        self.assertIn('"resume"', run_ps1)
         self.assertIn('"doctor"', run_ps1)
         self.assertIn('"exec"', run_ps1)
         self.assertIn("Doctor summary:", run_ps1)
         self.assertIn("host.vm-datadir", run_ps1)
         self.assertIn("host.key-duplicates", run_ps1)
+        self.assertIn("host.hv-guest-svc", run_ps1)
         self.assertIn("guest.ssh-dev", run_ps1)
         self.assertIn("guest.priv-boundary", run_ps1)
         self.assertIn("guest.lan-guard", run_ps1)
         self.assertIn("VM_BLOCK_HOST_LAN", run_ps1)
+        self.assertIn("VM_DISABLE_IPV6", run_ps1)
+        self.assertIn("VM_KEYBOARD_LAYOUTS", run_ps1)
         self.assertIn("guest.default-browser", run_ps1)
         self.assertIn('os.path.realpath("/usr/bin/x-www-browser")', run_ps1)
         self.assertIn("guest.clock", run_ps1)
         self.assertIn("guest.disk", run_ps1)
         self.assertIn("guest.ubuntu-vpn", run_ps1)
+        self.assertIn("guest.ipv6", run_ps1)
+        self.assertIn("guest.keyboard", run_ps1)
         self.assertIn("/usr/local/sbin/vpn-ctl", run_ps1)
         self.assertIn("CONFIGURED_DEFAULT_BROWSER", run_ps1)
+        self.assertIn("CONFIGURED_IPV6_HARDENING", run_ps1)
+        self.assertIn("CONFIGURED_KEYBOARD_LAYOUTS", run_ps1)
+        self.assertIn("91-devinfra-ipv6.conf", run_ps1)
+        self.assertIn("x11-xkb-utils", run_ps1)
+        self.assertIn("Disable-VMIntegrationService", run_ps1)
         self.assertIn("merge_mimeapps", run_ps1)
         self.assertIn("inst_res.returncode == 0", run_ps1)
         self.assertIn('if shutil.which("update-desktop-database"):', run_ps1)
@@ -441,11 +464,19 @@ class TestVmInfraV2(unittest.TestCase):
         for idx, block in enumerate(py_blocks):
             compile(block, f"run-env.ps1:py_block_{idx}", "exec")
 
+        # Verify embedded bash heredoc in run-env.ps1 (resume) passes bash -n
+        sh_blocks = re.findall(r"\$resumeSh\s*=\s*@'\r?\n(.*?)\r?\n'@", run_ps1, flags=re.S)
+        self.assertEqual(len(sh_blocks), 1, "Expected $resumeSh bash block in run-env.ps1")
+        sh_res = subprocess.run(["bash", "-n"], input=sh_blocks[0], capture_output=True, text=True)
+        self.assertEqual(sh_res.returncode, 0, f"bash -n failed for $resumeSh:\n{sh_res.stderr}")
+
     def test_hyperv_and_image_p0_2_st4_st6_contracts(self):
         hv = (REPO_ROOT / "vm/host/lib-hyperv.ps1").read_text(encoding="utf-8")
         self.assertIn("-Generation 2", hv)
         self.assertIn("-SecureBootTemplate MicrosoftUEFICertificateAuthority", hv)
         self.assertIn("-DynamicMemoryEnabled $true", hv)
+        self.assertIn("Disable-VMIntegrationService", hv)
+        self.assertIn("Guest Service Interface", hv)
         self.assertIn("Set-VMComPort", hv)
         self.assertIn("S-1-5-32-578", hv)
         self.assertIn("Add-LocalGroupMember -Name $hvGroupName", hv)
@@ -457,6 +488,8 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("IMAPI2FS.MsftFileSystemImage", img)
         self.assertIn('VolumeName = "cidata"', img)
         self.assertIn("Assert-FileSha256", img)
+        self.assertIn("__VM_DISABLE_IPV6__", img)
+        self.assertIn("__VM_KEYBOARD_LAYOUTS__", img)
         self.assertIn("tr -d '\\r' | bash -s", img)
         self.assertIn("Get-WslLinuxDistro", img)
         self.assertIsNone(
