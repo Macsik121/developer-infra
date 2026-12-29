@@ -152,6 +152,33 @@ namespace DevInfra {
     }
 }
 
+function Grant-XpraForegroundPermission {
+    param([int]$ProcessId)
+    if ($ProcessId -le 0) { return }
+    if (-not ("DevInfra.Win32Foreground" -as [type])) {
+        try {
+            $fgCs = @"
+using System;
+using System.Runtime.InteropServices;
+namespace DevInfra {
+    public static class Win32Foreground {
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool AllowSetForegroundWindow(uint dwProcessId);
+    }
+}
+"@
+            Add-Type -TypeDefinition $fgCs -Language CSharp -ErrorAction Stop | Out-Null
+        } catch {
+            # Safe fallback if C# compilation is restricted
+        }
+    }
+    if ("DevInfra.Win32Foreground" -as [type]) {
+        try {
+            [void][DevInfra.Win32Foreground]::AllowSetForegroundWindow([uint32]$ProcessId)
+        } catch {}
+    }
+}
+
 function Stop-XpraProcessTree {
     param([Parameter(Mandatory)][int]$ProcessId)
     if ($ProcessId -le 0) { return }
@@ -583,6 +610,7 @@ function Connect-XpraTransport {
             if ($canReuse) {
                 $guestClients = Get-GuestXpraClientCount -Ip $Ip
                 if ($guestClients -ne 0) {
+                    Grant-XpraForegroundPermission -ProcessId $existingPid
                     Write-Ok "Xpra session is already active (PID $existingPid, profile=$($perf.ProfileName)); window will appear on your desktop automatically."
                     return 0
                 }
@@ -656,8 +684,12 @@ function Connect-XpraTransport {
             "--video-scaling=off"
         )
         if ($encoding -notin @("webp", "jpeg", "png") -and -not [string]::IsNullOrWhiteSpace($perf.Encodings)) {
-            # Apply profile encodings (fast: scroll,rgb eliminates x264 teardown storms; sharp: scroll,rgb,h264)
+            # Apply profile encodings (fast: scroll,rgb,png; sharp: scroll,rgb,png,h264; server omits png so 0 window frames use PNG)
             $argsList += "--encodings=$($perf.Encodings)"
+        }
+        if (-not [string]::IsNullOrWhiteSpace($perf.KeyboardLayout)) {
+            # Pin Latin 'us' in XKB Group 0 so Windows layout-changed('ru') cannot break Ctrl+C/V hotkeys; omit grp:alt_shift_toggle so Windows+Xpra manage groups cleanly
+            $argsList += "--keyboard-layout=$($perf.KeyboardLayout)"
         }
         $argsList += $clipFlag
         if ($clipFlag -eq "--clipboard=yes") {
@@ -1034,6 +1066,15 @@ print(content, end="")
         if ($AppArgs.Count -gt 0) {
             $quotedExtra = @($AppArgs | ForEach-Object { "'" + ([string]$_).Replace("'", "'\''") + "'" }) -join " "
             $launchCmd += " -- $quotedExtra"
+        }
+
+        if (-not $NoAttach -and -not $Foreground) {
+            # Grant Windows 11 foreground permission to active Xpra_cmd.exe BEFORE launching guest app so new window raises immediately
+            $preDisplayNum = ($Config["XPRA_DISPLAY"] -replace '^:', '')
+            $preXpraPid = Get-RunningXpraClientPid -Ip $ip -DisplayNum $preDisplayNum
+            if ($preXpraPid -gt 0) {
+                Grant-XpraForegroundPermission -ProcessId $preXpraPid
+            }
         }
 
         $verb = if ($isRestart) { "Restarting" } else { "Launching" }

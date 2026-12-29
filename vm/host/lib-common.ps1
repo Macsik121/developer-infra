@@ -692,7 +692,8 @@ function Resolve-XpraPerfProfile {
         $autoRefresh = "0.25"
         $compress    = "1"
         $refreshRate = "60"
-        $encodings   = "scroll,rgb,h264"
+        # Include png on client so Xpra advertises window-icon=png; server omits png so 0 window frames use PNG
+        $encodings   = "scroll,rgb,png,h264"
     } else {
         # 2560x1600 / 1.6 = exact 1600x1000 (workarea 2560x1504 / 1.6 = exact 1600x940, zero fractional texel drift)
         $scaling     = "1.6"
@@ -702,7 +703,8 @@ function Resolve-XpraPerfProfile {
         $autoRefresh = "0.25"
         $compress    = "1"
         $refreshRate = "60"
-        $encodings   = "scroll,rgb"
+        # Include png on client so Xpra advertises window-icon=png; server omits png so 0 window frames use PNG
+        $encodings   = "scroll,rgb,png"
     }
 
     if ($Config.ContainsKey("XPRA_DESKTOP_SCALING") -and -not [string]::IsNullOrWhiteSpace($Config["XPRA_DESKTOP_SCALING"])) {
@@ -772,11 +774,32 @@ function Resolve-XpraPerfProfile {
         $transport = "tunnel"
     }
 
-    $sigToken = "prof=${rawProfile};tr=${transport};enc=${encoding};gl=${openglMode};vd=${videoDecoders};sc=${scaling};sp=${minSpeed};q=${quality};mq=${minQuality};ar=${autoRefresh};c=${compress};rr=${refreshRate};encs=${encodings}"
+    $rawKb = if ($Config.ContainsKey("VM_KEYBOARD_LAYOUTS") -and -not [string]::IsNullOrWhiteSpace($Config["VM_KEYBOARD_LAYOUTS"])) {
+        $Config["VM_KEYBOARD_LAYOUTS"].Trim()
+    } else {
+        "us,ru"
+    }
+    $kbParts = @()
+    foreach ($tok in $rawKb.Split([char[]]@(','))) {
+        $t = $tok.Trim().ToLowerInvariant()
+        if ($t -match '^[a-z0-9_-]{1,16}$' -and ($kbParts -notcontains $t)) {
+            $kbParts += $t
+        }
+    }
+    if ($kbParts.Count -eq 0) {
+        $kbParts = @("us", "ru")
+    } elseif ($kbParts[0] -ne "us") {
+        # Pin Latin 'us' in XKB Group 0 so Ctrl+C/V/T/W hotkeys keep working when Windows is on Russian layout
+        $kbParts = @("us") + @($kbParts | Where-Object { $_ -ne "us" })
+    }
+    $keyboardLayout = $kbParts -join ","
+
+    $sigToken = "prof=${rawProfile};tr=${transport};enc=${encoding};gl=${openglMode};vd=${videoDecoders};sc=${scaling};sp=${minSpeed};q=${quality};mq=${minQuality};ar=${autoRefresh};c=${compress};rr=${refreshRate};encs=${encodings};kb=${keyboardLayout}"
     return @{
         ProfileName      = $rawProfile
         Encoding         = $encoding
         Encodings        = $encodings
+        KeyboardLayout   = $keyboardLayout
         OpenGl           = $openglMode
         VideoDecoders    = $videoDecoders
         DesktopScaling   = $scaling
