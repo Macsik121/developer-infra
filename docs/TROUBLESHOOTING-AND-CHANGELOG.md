@@ -255,6 +255,8 @@
 
 ## Инцидент #13 — Падение производительности Waterfox с ~50 FPS до постоянных 5 FPS
 
+> **Актуализация (2026-12-29, коммит `bd506f1`):** ранний обходной профиль из `#13` (`--video-encoders=none`, `--desktop-scaling=off`) заменён полноценным конвейером **`Xorg Xdummy + Xpra 7.0/6.5 + SSH Loopback Tunnel 127.0.0.1:14599`** с масштабом `1.6x` (`1600x1000`), аппаратным скроллом `scroll` (`xxhash` + `glBlitFramebuffer`), `rgb/lz4`, `turbojpeg` и починенным `libyuv+x264` (`38–50 FPS`, задержка кодирования `2–6 мс`). Подробности и живые замеры — в **Инциденте #17** ниже.
+
 - **Симптом:** браузер Waterfox (и окна Xpra в целом) деградируют с ~50 FPS до постоянных 5 FPS, прокрутка и перерисовка идут рывками.
 - **Первопричины (5 накладывающихся узких мест):**
   1. **Программный x264/vpx видеокодер на VM без GPU + `--opengl=no` на Windows:** Xpra в режиме `auto` переключался на тяжёлое CPU-видеокодирование на 4 vCPU VM, а клиент на Windows рисовал каждый 1080p-кадр через CPU Cairo (`--opengl=no`) и софтверное масштабирование (`--desktop-scaling`).
@@ -317,6 +319,33 @@
   .\run-env.ps1 sync-guest
   .\app-ctl.ps1 restart waterfox   # 1 раз, если Waterfox был открыт до обновления (--no-remote -> --new-instance)
   .\run-env.ps1 doctor
+  ```
+
+---
+
+## Инцидент #17 — Задержка 141 мс и потолок 11 FPS при скролле на HiDPI 2560x1600 (отключённый `scroll` в Xpra 6.5, фризы `libwebp`, сбой `BGRA` CSC в Xpra 7.0 и отброшенные CVT-RB режимы Xorg)
+
+- **Симптом:** на экране хоста `2560x1600 @ 192 DPI` со связкой `Xorg :100 → Xpra Server 7.0 → SSH Tunnel 127.0.0.1:14599 → Windows Xpra Client 6.5` активный скролл в браузере и крупных GUI-окнах застревает на **`11 FPS`**, полная задержка кадра достигает **`141 мс`** (`batch.delay.cur = 40 мс`), серверная задержка кодирования держится на **`39 мс`** (`xpra` грузит `58%` CPU), а подключение клиента на старте подвисает на ~3 секунды на тесте `mf: av1`.
+- **Первопричины (`V3` аудит живого стенда и исходного кода Xpra `7.0` / `v6.5`):**
+  1. **`XPRA_SCROLL_ENCODING=0` по умолчанию в Windows-клиенте Xpra 6.5 (`xpra/client/subsystem/encoding.py:33`):** клиент не анонсировал кодек `scroll`, из-за чего `encoding.scrolling.enabled` оставался `False` (`0` scroll-кадров) и сервер перекодировал 100% площади окна (`1.71 Mpx`) на каждый шаг прокрутки.
+  2. **Однопоточный bottleneck `libwebp` + `--compress=0` + `socket.cork=True`:** кодирование одного кадра `1600x940` в `webp` занимало **`72–121 мс`** (полоса `1600x100` — `16.4 мс`) против **`1.57 мс`** (`0.14 мс` на полосу) у `rgb24+lz4`. При этом `--compress=0` гнал сырые несжатые пакеты (`~237 КБ/пакет`, `1.73 ГБ` за 9 минут), а `TCP_CORK` добавлял микрозадержки отправки.
+  3. **Баг `XPRA_BROWSER_ALPHA_FIX` в Xpra 7.0 (`compress.py:847, 2271`) и `video_subregion`:** сброс `has_alpha=False` на `BGRA`-окнах браузера отключал конвертацию `BGRA -> BGRX`, ломая `libyuv`/`x264` (`Error: no video pipeline options found`), пока `video_subregion` (`video-mode=True`) принудительно расширял damage до полного окна.
+  4. **Нечётный масштаб `1.5` (`1707x1067`) и отброшенные `Modeline` в `/run/user/1001/xpra-xorg.log`:** без `DacSpeed 30000` и `Option "ReducedBlanking" "true"` драйвер `dummy_drv` отвергал все 11 кастомных CVT-RB режимов (`Not using mode`), а дробный коэффициент `1.5` создавал нечётную геометрию `1707x1003`.
+- **Исправлено в коде (коммит `bd506f1`):**
+  - `vm/guest/xpra/xorg.conf`: добавлены `DacSpeed 30000`, `VideoRam 384000`, расширенные `HorizSync`/`VertRefresh`, `Option "ReducedBlanking" "true"` и режим `"2048x1280"` (`60.0 Hz`, масштаб `1.25`) — все 12 `*Mode` принимаются без единого `Not using mode`.
+  - `vm/guest/systemd/xpra@.service`: выставлены `XPRA_BROWSER_ALPHA_FIX=0`, `XPRA_VIDEO_SUBREGION=0`, `XPRA_BATCH_MIN_DELAY=5`, `XPRA_BATCH_START_DELAY=10`, `XPRA_BATCH_MAX_DELAY=100`, `XPRA_TRUE_LOSSLESS=1`, `XPRA_LOSSLESS_ENCODINGS=rgb24,rgb32`, `XPRA_REFRESH_ENCODINGS=rgb24,rgb32`, `XPRA_WEBP_EFFICIENCY_CUTOFF=0`, `XPRA_SOCKET_NODELAY=1`, `XPRA_SOCKET_CORK=0`, `--ssh-upgrade=no`, `--encodings=h264,vp9,vp8,scroll,rgb,jpeg,jpega,png,png/P,png/L`, `--compress=1`.
+  - `vm/host/lib-common.ps1` + `app-ctl.ps1` + `devvm.env.example`: дефолт профиля `fast` переведён на целочисленный делитель **`1.6`** (`1600x1000` / workarea `1600x940`), `quality=75`, `minQuality=50`, `autoRefresh=0.20`, `compress=1`; на клиенте включены `XPRA_SCROLL_ENCODING=1`, `XPRA_B_FRAMES=0`, `XPRA_SOCKET_NODELAY=1`, `--csc-modules=libyuv,cython` и `--video-decoders=all,no-mf,no-gstreamer` (для 6.x) / `all,no-mf` (для 7.x+); обновлён `SignatureToken`.
+  - `user-data.tmpl` + `run-env.ps1 sync-guest`: гарантирована установка `xpra-codecs` и авто-рестарт `xpra@100.service` при обновлении флагов.
+- **Подтверждённый `V3` результат на живом стенде (До → После под активным скроллом):**
+  - `damage.fps`: `11 FPS` → **`38 – 50 FPS`** (×3.5–4.5);
+  - `damage.in_latency` (`avg` / `90p`): `39 / 53 мс` → **`2–6 / 5–10 мс`** (в 6.5–19 раз ниже);
+  - `damage.frame-total-latency`: `141 мс` → **`41 – 68 мс`** (`batch.delay.cur`: `40 мс` → **`3–6 мс`**);
+  - `average_region_size`: `1,712,121 px` → **`137,182 – 228,670 px`** (`scrolling.enabled=True`, `webp=0`, `compressor=lz4`, средний пакет `237 КБ` → **`28.8 КБ`**);
+  - старт клиента: `@06.648` → **`@03.903`** (быстрее на ~2.75 с).
+- **Быстрая проверка активного конвейера внутри VM (под `dev`):**
+  ```bash
+  xpra info :100 | grep -E "screen\.0\.size=|compressor=|socket\.(cork|nodelay)=|scrolling\.enabled=|damage\.(fps|frame-total-latency|in_latency\.avg)=|total_frames\."
+  grep -E 'VideoRAM|ReducedBlanking|\*Mode "|Not using mode' /run/user/1001/xpra-xorg.log
   ```
 
 ---

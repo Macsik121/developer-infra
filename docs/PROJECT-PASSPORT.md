@@ -2,7 +2,7 @@
 
 - **Версия паспорта:** 1.3 (актуализирован по завершении Фазы A Stage 1 `lite`; синхронизирован с `ADR-001` и `SPEC-v3`)
 - **Статус:** Stage 1 `lite` (Фаза A) завершён и покрыт автотестами + CI; следующий архитектурный этап — Stage 2 `full` / `L0–L5` (`ADR-002`)
-- **Дата фиксации:** 2026-12-26
+- **Дата фиксации:** 2026-12-29
 - **Приоритет позиционирования:** **Публичный Open-Source продукт** (первичный фокус) с естественной кастомизацией под личный рабочий инструмент через внешний слой плагинов и сильной инженерной документацией.
 - **Связанные документы:**
   - [`docs/ADR-001-hyperv-vm-first.md`](./ADR-001-hyperv-vm-first.md) *(архитектура Stage 1; заметки о Stage 2 будут заменены `ADR-002`)*
@@ -133,7 +133,7 @@
 | **`OBJ-1` Изоляция** | Hyper-V Gen2, `dev`/`vmadmin`, `LAN_GUARD` (`mangle`), отключение IPv6 на внешних NIC (`VM_DISABLE_IPV6=1`), отключение Hyper-V `Guest Service Interface`, `file-ctl.ps1` | — | + аппаратный `vpn-gw` (защита даже от `root`/Docker/LPE), раздельные ВМ `surf`/`dev`/`lab` |
 | **`OBJ-2` Системный VPN** | `ubuntu-vpn` внутри ВМ, `vpn-ctl.ps1`, `sync-exit-tz.sh`, авто-детект `host-vpn`/`devinfra-vpn`, восстановление туннеля в `resume` | Интеграция `locale-sync` (после релиза в `ubuntu-vpn`) | + прозрачный шлюз `vpn-gw`, `TCPMSS` + `Docker MTU 1280`, сменный контракт провайдера `L1` |
 | **`OBJ-3` Приватность и Real-OS** | Waterfox (`balanced` / `strict-rfp`), `sync-exit-tz.sh`, раскладка `us,ru` (`Alt+Shift`, `setxkbmap`), базовые шрифты + `fonts-noto-color-emoji` | — | + устранение артефактов Cloud Image в `workstation-base`, отдельная `devinfra-surf` |
-| **`OBJ-4` Плавный UX** | Xpra 6.x (`noprobe`, ASCII cache, `min-speed=80`, `compress=1`), `--clipboard=no` по умолчанию + opt-in `-Clipboard` (`CLIPBOARD` + `fix-clipboard`), `file-ctl.ps1`, `run-env.ps1 exec` / `resume`, браузер по умолчанию Waterfox + VPN-guard | Ярлыки Windows Start Menu / Desktop | + `workstation-base` (AppArmor, `inotify`, keyring, Zero-Snap) + **2 режима IDE (`Remote-SSH` и `In-VM GUI`)** |
+| **`OBJ-4` Плавный UX** | Xorg Xdummy (`ConstantDPI`, 12 CVT-RB режимов) + Xpra 7.0/6.5 поверх SSH loopback-туннеля `127.0.0.1:14599` (`noprobe`, ASCII cache, масштаб `1.6x` `1600x1000`, `scroll` + `rgb/lz4` + `turbojpeg` + `x264`, `min-speed=95`, `compress=1`, `38–50 FPS` / `2–6 мс` encode latency), `--clipboard=no` по умолчанию + opt-in `-Clipboard` (`CLIPBOARD` + `fix-clipboard`), `file-ctl.ps1`, `run-env.ps1 exec` / `resume`, браузер по умолчанию Waterfox + VPN-guard | Ярлыки Windows Start Menu / Desktop | + `workstation-base` (AppArmor, `inotify`, keyring, Zero-Snap) + **2 режима IDE (`Remote-SSH` и `In-VM GUI`)** |
 | **`OBJ-5` Ядро `L0–L3` + Плагины** | Ядро `L0–L1` в одномашинном режиме | — | Универсальное ядро `L0–L3` (`01-dev-base`) + внешний слой `examples/stacks/` (`OmniRoute+Claude`, `Antigravity` и др.) |
 | **`OBJ-6` Надёжность** | Чекпоинты (`snap`/`rollback`), единый `doctor`, `sync-guest`, `resume`, `diag-env.ps1`, автотесты + GitHub CI, CRC32-релизы | — | + `data.vhdx` (`/workspace`), бэкап `secrets-local`, чекпоинт после `L3` |
 | **`OBJ-7` Open-Source и рост** | `ADR-001`, `SPEC-v3`, `PROJECT-PASSPORT.md`, чистый `vm/guest/`, архивация legacy Docker в `archive/`, актуальный `README.md`, зелёный GitHub Actions CI | — | + `ADR-002`, публичные гайды контрибьютора, эволюционный `KVM`-драйвер после стабилизации `Stage 2` |

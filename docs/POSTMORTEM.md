@@ -1,9 +1,9 @@
 # Postmortem — Полная ретроспектива, эволюция и реестр решений `developer-infra`
 
-- **Дата среза:** 2026-12-22
-- **Точка состояния:** `Stage 1 (lite)` — рабочий, `V3`-подтверждённый на железе контур; документация `Stage 1` синхронизирована и заморожена; целевая архитектура `Stage 2 (full / L0–L5)` согласована и ожидает `ADR-002` после доводки `lite`.
+- **Дата среза:** 2026-12-29
+- **Точка состояния:** `Stage 1 (lite)` — зрелый, `V3`-подтверждённый на железе контур (включая завершённый Фазу A и 3-этапный цикл архитектурной оптимизации графики `Xorg Xdummy + Xpra 7.0/6.5 + SSH Loopback Tunnel` с живым ростом `11 → 38–50 FPS`); целевая архитектура `Stage 2 (full / L0–L5)` согласована и ожидает `ADR-002`.
 - **Связанные документы:**
-  - [`docs/PROJECT-PASSPORT.md`](./PROJECT-PASSPORT.md) *(v1.2 — frozen baseline)*
+  - [`docs/PROJECT-PASSPORT.md`](./PROJECT-PASSPORT.md) *(v1.3 — Stage 1 `lite` baseline)*
   - [`docs/ADR-001-hyperv-vm-first.md`](./ADR-001-hyperv-vm-first.md)
   - [`docs/SPEC-v3-vm-first.md`](./SPEC-v3-vm-first.md)
   - [`docs/TROUBLESHOOTING-AND-CHANGELOG.md`](./TROUBLESHOOTING-AND-CHANGELOG.md)
@@ -47,6 +47,13 @@
   - Проведена финальная синхронизация `PROJECT-PASSPORT.md` v1.2 ↔ `ADR-001` ↔ `SPEC-v3` — документационный дрейф устранён, документация Stage 1 заморожена.
 - **Тактическое решение по порядку работ:** не прыгать сразу в реализацию `L0–L5` / `ADR-002`, а сначала довести рабочий `developer-infra lite` до зрелой точки (Фаза A), соблюдая 3 предохранителя совместимости с будущим `Stage 2`.
 
+### Эпоха 4 — Завершение Фазы A и 3-этапный цикл оптимизации графики `Xorg + Xpra 7.0/6.5` (2026-12-26 → 2026-12-29)
+- **Фаза A (`Stage 1 lite`):** закрыты `doctor`, `exec`, `resume`, авто-детект `VM_DATA_DIR` из Hyper-V, установка `/opt`-приложений (`Android Studio / asfp`), системный URL-guard `devinfra-open-url` (`Zenity`), миграция с устаревшего `Xvfb` на **`Xorg Xdummy` (`ConstantDPI`)** и переход с вложенного `xpra proxy` на прямой loopback SSH-туннель **`127.0.0.1:14599`** с `0600` auth-токеном.
+- **3-этапный R&D-цикл оптимизации оконного конвейера (коммит `bd506f1`, 2026-12-29):**
+  - На реальном стенде (`2560x1600 @ 192 DPI`, `Intel UHD Graphics`, `i7-13620H` 10 vCPU / 14 GB RAM, `Server Xpra 7.0 ↔ Windows Client Xpra 6.5`) проведён полный read-only аудит всех 4 звеньев (`Xorg capture → Xpra encode → SSH Tunnel → Windows Client`), микробенчмарк кодеков и хирургическая правка 8 файлов без затрагивания `Waterfox` и `DEVINFRA_VM_LAN_GUARD`.
+  - Вскрыты и устранены 4 корневых узких места (`XPRA_SCROLL_ENCODING=0` в клиенте 6.5, однопоточный `libwebp` `72–121 мс/кадр`, баг `XPRA_BROWSER_ALPHA_FIX` на `BGRA`-окнах в Xpra 7.0 и отбрасывание всех 11 CVT-RB `Modeline` в `Xorg`).
+  - Живой A/B замер под активным скроллом подтвердил рост FPS с **`11` до `38–50 FPS`**, снижение серверной задержки кодирования с **`39 мс` до `2–6 мс`** и полной задержки кадра с **`141 мс` до `41–68 мс`** (детальный 4-блочный `[POSTMORTEM]` и таблицы замеров — в Разделе 8 ниже).
+
 ---
 
 ## 2. Полный реестр ПРИНЯТЫХ решений (`Accepted Decisions`)
@@ -58,7 +65,7 @@
 | **Hyper-V Gen2 Headless Ubuntu 24.04 Cloud VM** | Type-1 аппаратная изоляция, Secure Boot (`MicrosoftUEFICertificateAuthority`), Dynamic Memory (`1024–6144 MB`), `2 GB zram`, `COM1` serial console, `IMAPI2FS` `seed.iso`. | `V3` |
 | **Разделение ролей `dev` / `vmadmin`** | `dev` (без `sudo`) для повседневных окон/shell/файлов; `vmadmin` (scoped `sudo`) только для `vpn-ctl.ps1`, `diag-env.ps1`, `sync-guest`, `rollback`. | `V3` |
 | **`DEVINFRA_VM_LAN_GUARD` в `mangle` (IPv4 + IPv6)** | Стоит на pos 1 `mangle OUTPUT/INPUT` строго до `filter/DEVINFRA_OUT`; динамический `$GW`; пропускает только `lo`, `sing-tun`, DHCP, SSH к `$GW`, `fwmark 0xff` и bootstrap-only `$GW:53` строго вне `strict`; дропает `RFC1918`, `169.254.0.0/16`, `fc00::/7`, `fe80::/10` на uplink `$iface`. | `V3` |
-| **Hardened Xpra 6.x + `app-ctl` на cgroups** | `--clipboard=no` по умолчанию, opt-in `-Clipboard` с пином `CLIPBOARD` (без `PRIMARY`) + `fix-clipboard`; `XPRA_OPENGL=noprobe` + ASCII `XDG_CACHE_HOME` и `XPRA_LOG_DIR`; `--video-encoders=none`, `aes128-gcm`, `--av-sync=no`, `--system-tray=no`; `systemd --user .scope` cgroups + `ExecStop stop-all`. | `V3` |
+| **Hardened Xorg Xdummy + Xpra 7.0/6.5 + `app-ctl` на cgroups** | `Xorg` (`dummy_drv` + `ConstantDPI`, `DacSpeed 30000`, `ReducedBlanking`, 12 CVT-RB режимов); loopback SSH-туннель `127.0.0.1:14599` (`0600` токен, `aes128-gcm`, `TCP_NODELAY=1`, `TCP_CORK=0`, `lz4=1`); профиль `fast` `1.6x` (`1600x1000`), `XPRA_SCROLL_ENCODING=1`, `XPRA_BROWSER_ALPHA_FIX=0`, `XPRA_VIDEO_SUBREGION=0`, исключение медленного `webp` в пользу `scroll + rgb/lz4 + turbojpeg + x264`, `--video-decoders=all,no-mf,no-gstreamer`; `--clipboard=no` по умолчанию (opt-in `CLIPBOARD`), `XPRA_OPENGL=noprobe`, ASCII `XDG_CACHE_HOME`/`XPRA_LOG_DIR`, `systemd --user .scope` cgroups + `ExecStop stop-all`. | `V3` (`38–50 FPS`) |
 | **`file-ctl.ps1`** | Безопасный перенос файлов и папок хост ↔ ВМ от имени `dev` с ASCII-стейджингом (`C:\Users\Public\devinfra-xfer-*`), `ZIP_STORED` и Zip-Slip защитой. | `V3` |
 | **Гигиена кодировок и артефактов (`ST-7`)** | Все `.ps1` строго **7-bit ASCII** (безопасность под PowerShell 5.1 RU CP1251); 6 гостевых исполняемых скриптов строго **LF + `0755`**; атомарный CRC32 `scripts/build-release-zips.py` + `vite.config.ts` middleware. | `V2–V3` |
 
@@ -145,7 +152,7 @@
 | **Q1** | **Судьба legacy Docker-файлов в корне репо** (`Dockerfile`, `docker-compose*.yaml`, `supervisord.conf`, `novnc-index.html`, `start-claude.*`, `host-vpn/`, `sing-box/`): удалить полностью из `main` или вынести в архивную ветку/папку перед публичным релизом? | **Фаза A (Трек A3)** |
 | **Q2** | **Выбор первого трека доводки `developer-infra lite` (Фаза A):** `A1` (`doctor` + `resume` + аудит `sync-guest`), `A2` (UX: `us,ru`, шрифты, полировка `file-ctl.ps1`, ярлыки), `A3` (чистка legacy + тесты + `README`), или `A4` (forward-compat `vpn-ctl.ps1` под `host-vpn` / `locale-sync`)? | **Следующий шаг** |
 | **Q3** | **Нужен ли второй массовый браузер** (например, Firefox ESR или Chromium) в качестве опции рядом с Waterfox для сценариев, где доля рынка браузера критична против антифрода? | **Фаза A / B** |
-| **Q4** | **Практическая проверка плавности Xpra после инцидентов `#13` и `#14`:** достаточно ли текущей отзывчивости на тяжёлых сайтах и Electron-окнах, или требуется дополнительный тюнинг Xpra/DPI в `lite`? | **Фаза A (живой `V3` фидбэк)** |
+| **Q4** | **Практическая проверка плавности Xpra после инцидентов `#13` и `#14`:** достаточно ли текущей отзывчивости на тяжёлых сайтах и Electron-окнах, или требуется дополнительный тюнинг Xpra/DPI в `lite`? | **Закрыто (`V3`, 2026-12-29, коммит `bd506f1` — `38–50 FPS`, `2–6 мс` encode latency, масштаб `1.6x`)** |
 | **Q5** | **Стратегия бэкапа `/workspace/secrets-local` и конфигов `data.vhdx`:** отдельный зашифрованный экспорт на Windows-хост или ручная процедура в runbook? | **Фаза B (`ADR-002`)** |
 | **Q6** | **Минимальный формат плагинов `plugins.d/` и провижинера `L2–L4`:** оставляем минималистичный Python/Bash-раннер + JSON-манифесты (KISS) или переводим `L2–L4` на `ansible-local` внутри ВМ, когда стеков станет >3? | **Фаза B (`ADR-002`)** |
 | **Q7** | **Эволюция контракта с `ubuntu-vpn`:** после стабилизации `feat/hardening-v3` и `host-vpn-phase1` в `main` — добавляем ли туда опцию `VPN_TRANSIT_IFACES="eth1"` для нативного шлюза `vpn-gw`? | **Фаза B/C (в репо `ubuntu-vpn`)** |
@@ -154,12 +161,75 @@
 
 ## 7. Срез текущего состояния репозитория (`Baseline Snapshot`)
 
-- **Работающий `V3`-стек (`Stage 1 · lite`):** `run-env.ps1`, `app-ctl.ps1`, `file-ctl.ps1`, `vpn-ctl.ps1`, `diag-env.ps1`, `vm/host/*`, `vm/guest/*` (6 исполняемых LF-скриптов `0755`).
-- **Документация (синхронизирована и заморожена для Stage 1):**
-  - `docs/PROJECT-PASSPORT.md` (v1.2)
+- **Работающий `V3`-стек (`Stage 1 · lite`):** `run-env.ps1`, `app-ctl.ps1`, `file-ctl.ps1`, `vpn-ctl.ps1`, `diag-env.ps1`, `vm/host/*`, `vm/guest/*` (исполняемые LF-скрипты `0755` + `vm/guest/xpra/xorg.conf`).
+- **Документация (синхронизирована для Stage 1 `lite`):**
+  - `docs/PROJECT-PASSPORT.md` (v1.3)
   - `docs/ADR-001-hyperv-vm-first.md` (Stage 1 Accepted, Stage 2 → `ADR-002`)
   - `docs/SPEC-v3-vm-first.md` (Stage 1 Implemented & Synced)
-  - `docs/TROUBLESHOOTING-AND-CHANGELOG.md` (Инциденты `#01–#14`)
+  - `docs/TROUBLESHOOTING-AND-CHANGELOG.md` (Инциденты `#01–#17`)
   - `docs/POSTMORTEM.md` (этот документ)
-- **Проверки и сборка:** `tests/test_vm_infra.py` (**12/12 PASS**), `compile_applet` + `lint_applet` (**PASS**), релизные архивы (`developer-infra-build.zip` — 30 файлов, `ubuntu-vpn-repo.zip` — 37 файлов, CRC32 OK).
-- **Активный вектор:** старт **Фазы A (`developer-infra lite` Enhancement)** с соблюдением предохранителей `D2` → затем **`ADR-002`** и поэтапная реализация **`Stage 2 (full / L0–L5)`**.
+- **Проверки и автотесты:** `python3 -m unittest discover -s tests -v` (`tests/test_vm_infra.py` — **14/14 PASS**, `1 skipped` для gitignored release-zip в standalone checkout).
+- **Активный вектор:** опциональная точечная настройка браузерного слоя (`Waterfox` smooth/discrete scroll & композитор) либо переход к **`ADR-002`** и поэтапной реализации **`Stage 2 (full / L0–L5)`**.
+
+---
+
+## 8. Целевой `[POSTMORTEM]`: Оптимизация графического конвейера `Xorg + Xpra 7.0/6.5 + SSH Tunnel` (2026-12-29, коммит `bd506f1`)
+
+### 8.1. Задача и граничные условия
+- **Стенд:** Windows 11 Pro RU (`2560x1600 @ 192 DPI`, `Intel UHD Graphics` OpenGL `4.6.0`, кириллический `%USERPROFILE%`), Hyper-V Gen2 headless Ubuntu 24.04.5 VM `devinfra-lite` (`13th Gen Intel Core i7-13620H`, 10 vCPU, 14 GB RAM), связка `Xorg 21.1.12 (dummy_drv 0.4.1-3 xpra.org) → Xpra Server 7.0 → OpenSSH Loopback Tunnel (127.0.0.1:14599) → Windows Xpra Client 6.5`.
+- **Цель:** вывести интерактивную работу с текстом, окнами IDE/CLI и скроллом в браузере максимально близко к плавным **~60 FPS** без микровзрывов задержки (вне скоупа воспроизведения YouTube/видео).
+- **Жёсткие ограничения (`Scope & Invariants`):** не трогать политики `Waterfox`, `ubuntu-vpn` и `DEVINFRA_VM_LAN_GUARD`; сохранить pure 7-bit ASCII и совместимость с PowerShell 5.1 / .NET 4.8, защиту кириллических путей (`--opengl=noprobe`, `XDG_CACHE_HOME`), zero-sudo для `dev`, Ubuntu 24.04 симлинк `/etc/xdg/systemd/user` и hardened-флаги Xpra (`0600` auth-токен, порт `14599`).
+
+### 8.2. «Кладбище идей» (отброшенные гипотезы и варианты)
+
+| Отброшенный вариант / гипотеза | Причина отказа (проверено кодом и замерами `V3`) |
+| :--- | :--- |
+| **1. Пробивать прямой AES-TCP порт сквозь `DEVINFRA_VM_LAN_GUARD` из-за якобы узкого `ssh.exe`-туннеля** | Замер `ss -tin` и `top` опроверг гипотезу об упоре в SSH: реальный `minrtt` сокета равен **`0.005–0.030 мс`**, `delivery_rate` loopback/VMBus достигает гигабит/с, а `sshd` потребляет всего **`1–4%` CPU**. Канал забивался не шифрованием `aes128-gcm`, а отсутствием `scroll` (`1.71 Mpx/кадр`) при `--compress=0` (`1.73 ГБ` за 9 минут) и `socket.cork=True`. Периметр `DEVINFRA_VM_LAN_GUARD` сохранён без единой дыры. |
+| **2. Гипотеза «Xorg отбрасывает только нечётный `1707x1067`» (удалить `1707x1067` из `xorg.conf`)** | Чтение `/run/user/1001/xpra-xorg.log` показало, что Xorg отбрасывал **все 11 из 11** кастомных `Modeline` (`Not using mode ...`), потому что у `dummy_drv` без `DacSpeed` стоял потолок `300 MHz`, а без `Option "ReducedBlanking" "true"` отвергались все CVT-RB тайминги. После фикса Xorg чисто принимает все 12 режимов (включая `1707x1067`, `1600x1000`, `2048x1280`, `3840x2160`) с `0` ошибок `Not using mode`. |
+| **3. Оставить `libwebp` в авто-выборе кодеков и lossless `auto-refresh`** | Живой микробенчмарк на гостевом `i7-13620H` вскрыл катастрофическую задержку однопоточного `libwebp`: **`16.40 мс`** на полосу `1600x100` и **`72.10–121.15 мс`** на окно `1600x940` против **`0.14 мс` / `1.57 мс`** у `rgb24+lz4` (**в 77–117 раз быстрее!**) и `1.65 мс` / `10.56 мс` у SIMD `libturbojpeg`. |
+| **4. Исключить `webp` через синтаксис `--encodings=all,-webp` или `all,no-webp`** | Проверка `xpra.scripts.config.fixup_encodings()` показала баг парсера Xpra 7.0: он удаляет `'webp'`, но оставляет строковый мусор `'-webp'` / `'no-webp'` в конце `opts.encodings`. Заменено на чистый явный список `--encodings=h264,vp9,vp8,scroll,rgb,jpeg,jpega,png,png/P,png/L`. |
+| **5. Жёстко зажать клиентские декодеры в `--video-decoders=openh264,vpx`** | Ограничило бы декодирование H.264 одним Baseline-профилем `openh264` и отключило бы доступные HW/SW декодеры (`nvdec`, `vpl`, `aom`, `dav1d`). В модуле `xpra/codecs/video.py` функция `filt()` чисто поддерживает синтаксис `all,no-mf,no-gstreamer` (для 6.x) / `all,no-mf` (для 7.x+), убирая только 3-секундный сбой `mf: av1`. |
+| **6. Добавить `IPQoS lowdelay` в `Ensure-DevSshConfig`** | Устаревший ToS-ключ в современном Win32-OpenSSH: нулевой выигрыш на виртуальной шине Hyper-V VMBus при риске отбрасывания пакетов политиками Windows WFP. |
+
+### 8.3. Подводные камни и ошибки, вскрытые при диагностике
+1. **Тихое отключение `scroll` в клиенте Xpra 6.5 (`Server 7.0 ↔ Client 6.5` mismatch):** на сервере `Xpra 7.0` были установлены `python3-xxhash` и `XShm`, но в `xpra info :100` горело `encoding.scrolling.enabled=False` и `0` scroll-кадров. Разбор исходников тега `v6.5` (`xpra/client/subsystem/encoding.py:33`) показал, что в 6.5 `SCROLL_ENCODING = envbool("XPRA_SCROLL_ENCODING", False)` (изменено на `True` только в 7.0). Без `XPRA_SCROLL_ENCODING=1` на Windows клиент вообще не присылал `'scroll'` в `encodings.core`.
+2. **Баг `XPRA_BROWSER_ALPHA_FIX` в Xpra 7.0 (`xpra/server/window/compress.py:847, 2271`):** для окон типа `browser` с глубиной 32 бита (`pixel-format=BGRA`, `opaque-region=100%`) флаг `BROWSER_ALPHA_FIX=True` сбрасывал `self.has_alpha = False`, из-за чего пропускалась ветка конвертации `BGRA -> BGRX`. Так как `libyuv`, `cython` и `x264` принимают только `BGRX` (`get_csc_specs("BGRA") == {}`), видеопайплайн падал с `Error: no video pipeline options found`, а активный `video_subregion` (`video-mode=True`) заставлял пересылать 100% окна (`1,712,121 px`) на каждый кадр.
+3. **Неполный `SignatureToken` при переиспользовании сессии в `app-ctl.ps1`:** раньше токен в `Resolve-XpraPerfProfile` не включал `XPRA_ENCODING`, `XPRA_OPENGL` и `XPRA_VIDEO_DECODERS`, поэтому изменение этих параметров не триггерило автоматический реконнект живого фонового клиента.
+4. **Ложная интерпретация `ping_latency` в `xpra info`:** `client.ping_latency.avg = 37–41 мс` и `server.ping_latency.avg = 29–33 мс` легко спутать с сетевой задержкой SSH, хотя `ss -tin` фиксирует `minrtt = 0.005–0.030 мс`. В Xpra ping-пакеты проходят через основной Python/GTK event-loop и отражают занятость UI-потока отрисовкой кадров.
+5. **Побочный эффект CLI `xpra encoder`:** вызов `xpra encoder` без аргументов на живой машине спавнит отдельный демон на `:1000` (требуется немедленный `xpra stop :1000`).
+
+### 8.4. Финальное решение, результаты замеров «До / После» и инженерные уроки
+
+#### Микробенчмарк кодеков внутри VM `devinfra-lite` (`i7-13620H`, Python + нативные модули Xpra 7.0)
+
+| Регион кадра | `rgb24 + lz4 (level=1)` | `libturbojpeg (q=75)` | `libyuv + x264 (ultrafast)` | `libwebp` (lossy `q=75`) | `libwebp` (lossless refresh) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Полоса досвета при скролле **`1600x100`** | **`0.14 мс`** (`34.7 КБ`) | **`1.65 мс`** (`43.8 КБ`) | — | `16.40 мс` (`11.2 КБ`) | `11.29 мс` (`15.6 КБ`) |
+| Полное окно браузера **`1600x940`** | **`1.57 мс`** (`331 КБ`) | **`10.56 мс`** (`386 КБ`) | **`8.19 мс`** | `121.15 мс` (`98 КБ`) | `72.10 мс` (`141 КБ`) |
+
+#### Сводная таблица живых `V3`-замеров на стенде под активным скроллом (`:100`)
+
+| Метрика (`xpra info :100` / `top` / `ss -tin` / `journalctl`) | До правок | После правок (`T0..T6`, коммит `bd506f1`) | Достигнутый эффект |
+| :--- | :--- | :--- | :--- |
+| Масштаб и виртуальный экран (`screen.0.size`) | `1.5x` → `1707x1067` (нечётный) | **`1.6x` → `1600x1000`** (`+ 2048x1280` `1.25x` в `xorg.conf`) | Точный целочисленный делитель `2560x1600` (workarea `1600x940`), кратность 16/4, нулевой дробный ресемплинг шрифтов |
+| Принятые режимы в `/run/user/1001/xpra-xorg.log` | `0 / 11` кастомных `Modeline` (`Not using mode`) | **`12 / 12` `*Mode` приняты** (`VideoRAM: 384000 kB`, `DacSpeed 30000`, `ReducedBlanking`) | Нативная поддержка всех HiDPI/скейлинг разрешений вплоть до `3840x2160 @ 60 Hz` |
+| Реальный FPS окна при скролле (`damage.fps`) | `11 FPS` | **`38 – 50 FPS`** | **Рост реального FPS в 3.5 – 4.5 раза** |
+| Серверная задержка кодирования (`damage.in_latency` `avg` / `90p`) | `39 мс` / `53 мс` (`cur=42 мс`) | **`2 – 6 мс` / `5 – 10 мс`** (`cur=0..7 мс`) | **Снижение задержки сервера в 6.5 – 19 раз** |
+| Сквозная задержка кадра (`damage.frame-total-latency`) | `141 мс` | **`41 – 68 мс`** (`T3=41 мс`, `T0=50 мс`) | **Снижение полной задержки кадра в 2.1 – 3.4 раза** |
+| Клиентская задержка отрисовки (`batch.client-latency` `avg` / `recent`) | `55 мс` / `45 мс` | **`20 – 28 мс` / `16 – 29 мс`** | **Ускорение клиентского декодирования/рендера в 2+ раза** |
+| Текущая задержка батчера (`window.batch.delay.cur`) | Зажата на `40 мс` (`25 FPS` cap) | **`3 – 6 мс`** под активным скроллом | Адаптивный батчер больше не душит серию кадров |
+| Аппаратный скролл (`encoding.scrolling.enabled` / `total_frames.scroll`) | `False` / `0` кадров | **`True` / `320` кадров** (`376.2 Mpx`) | `xxhash` детектор + сдвиг текстуры `glBlitFramebuffer` на GPU Intel UHD |
+| Средняя площадь кодируемого региона (`average_region_size`) | `1,712,121 px` (100% окна) | **`137,182 – 228,670 px`** | **В 7.5 – 12.5 раза меньше пикселей кодируется на пакет** |
+| Скорость кодирования (`pixels_encoded_per_second`) | `44.6 Mpx/s` | **`64.9 – 133.9 Mpx/s`** | **Рост пропускной способности кодера до ×3** |
+| Фактический микс кодеков (`total_frames`) | `jpeg=6817`, `webp=219`, `rgb24=201`, `scroll=0`, `h264=0` | **`jpeg=3393`, `rgb32=2890`, `rgb24=1718`, `h264=643`, `scroll=320`, `png=149`, `jpega=133`, `webp=0`** | Устранён фриз на `webp`; работают `scroll`, `rgb+lz4`, `turbojpeg` и `libyuv+x264` |
+| Чёткость текста (`property.quality` `cur`/`min`, `auto_refresh`) | `60` / `35`, `400 мс` | **`75` / `50`, `200 мс`** (lossless `rgb24,rgb32`) | Выше базовое качество + мгновенная доводка текста до lossless |
+| Транспорт (`compressor`, `cork`, `nodelay`, трафик/пакет) | `none` (`0`), `cork=True`, `nodelay=None`, `~237.4 КБ/пакет` | **`lz4` (`1`), `cork=False`, `nodelay=True`, `~28.8 КБ/пакет`** | **В 8.2 раза меньше сетевого трафика на пакет** без буферизации `TCP_CORK` |
+| Время подключения клиента (`journalctl` `client 1 running`) | `@06.648` (3 с сбой `mf: av1`) | **`@03.903`** (`0` ошибок `paramiko` и `video pipeline`) | **Ускорение старта сессии на ~2.75 с** |
+| Нагрузка CPU в госте (`top -bn7 -d 1` при скролле) | `xpra`: `58.3%` (на `11 FPS`), `Xorg`: `8.3–9.6%`, `sshd`: `0–3.8%` | `xpra`: **`15–36%`** типично (пик `52–68%` на `50 FPS`), `Xorg`: **`4–13%`**, `sshd`: **`1–4%`** | **В ~3–4 раза меньше CPU на каждый отрисованный кадр** |
+| Нагрузка на хосте Windows (`Get-Process`) | `ssh.exe` + `Xpra_cmd.exe` | `ssh.exe`: `19.8 с` / `6.5 с` CPU (`10–12 МБ`); `Xpra_cmd.exe`: `107.8 с` CPU (`218.7 МБ`) | Нулевая деградация хоста, чистый профиль памяти |
+
+#### Ключевые инженерные уроки цикла
+1. **Проверяй реальную матрицу `Server ↔ Client` по исходникам обеих версий (`Code > Spec`):** при работе `Server 7.0 ↔ Client 6.5` серверные настройки бесполезны, если клиент по дефолту скрывает capability (`XPRA_SCROLL_ENCODING=0` в 6.5).
+2. **На локальном виртуальном линке `CPU time per frame` важнее коэффициента сжатия:** на Hyper-V VMBus (`>10 Gbps`, `0.03 мс` RTT) «тяжёлое» сжатие `libwebp` (`121 мс`) убивает интерактивность, тогда как `rgb24/32 + lz4 (level=1)` (`0.14–1.57 мс`) сжимает UI-полосы в ~13 раз практически бесплатно для CPU.
+3. **Математика HiDPI-скейлинга напрямую влияет и на чёткость шрифтов, и на кодеки:** переход с `1.5` (`1707x1067`) на точный делитель `1.6` (`1600x1000` для `2560x1600` и `1600x940` для рабочей области `2560x1504`) одновременно убрал мыло от дробного скейлинга текстур OpenGL и выровнял буферы под SIMD/макроблоки.
+4. **Изоляция периметра не требует компромиссов по скорости при чистом конвейере:** устранение лишней работы в `Xpra` уменьшило средний размер сетевого пакета в **8.2 раза**, позволив получить `38–50 FPS` прямо поверх штатного зашифрованного SSH-туннеля `127.0.0.1:14599` без ослабления `DEVINFRA_VM_LAN_GUARD`.
