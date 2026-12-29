@@ -324,50 +324,77 @@ function Start-XpraSshTunnel {
     }
 
     $authFileSafe = Write-XpraAuthTokenFile -Token $authToken
-    $localPort = Get-FreeLocalTcpPort
-    $tunArgs = @(
-        "-F", $SshConfigPath,
-        "-N", "-T",
-        "-o", "ExitOnForwardFailure=yes",
-        "-o", "Compression=no",
-        "-L", "127.0.0.1:${localPort}:127.0.0.1:14599",
-        "dev@${Ip}"
-    )
-    $tunArgStr = ConvertTo-Win32ArgString -ArgList $tunArgs
     Ensure-Directory $Paths.DataDir
-    try {
-        $tunProc = Start-Process -FilePath $ssh.Source `
-            -ArgumentList $tunArgStr `
-            -WindowStyle Hidden `
-            -RedirectStandardError $XpraTunnelErrLog `
-            -PassThru
-        Set-XpraLowLatencyProcess -Process $tunProc
-    } catch {
-        return $null
+
+    # Attempt 1 allocates a PTY (-n -tt -q) so OpenSSH sets TCP_NODELAY=1 + IPQoS=lowdelay on both
+    # ssh.exe and sshd (eliminates 30-40ms Nagle + Windows Delayed ACK stalls). Attempt 2 falls back to -N -T.
+    $tunnelAttempts = @(
+        @{ Mode = "pty-nodelay"; UsePty = $true },
+        @{ Mode = "non-pty";     UsePty = $false }
+    )
+
+    foreach ($attempt in $tunnelAttempts) {
+        $localPort = Get-FreeLocalTcpPort
+        if ($attempt.UsePty) {
+            $tunArgs = @(
+                "-F", $SshConfigPath,
+                "-n", "-tt", "-q",
+                "-o", "ExitOnForwardFailure=yes",
+                "-o", "Compression=no",
+                "-o", "IPQoS=lowdelay",
+                "-L", "127.0.0.1:${localPort}:127.0.0.1:14599",
+                "dev@${Ip}",
+                "exec sleep 2147483647"
+            )
+        } else {
+            $tunArgs = @(
+                "-F", $SshConfigPath,
+                "-N", "-T",
+                "-o", "ExitOnForwardFailure=yes",
+                "-o", "Compression=no",
+                "-o", "IPQoS=lowdelay",
+                "-L", "127.0.0.1:${localPort}:127.0.0.1:14599",
+                "dev@${Ip}"
+            )
+        }
+        $tunArgStr = ConvertTo-Win32ArgString -ArgList $tunArgs
+        $tunProc = $null
+        try {
+            $tunProc = Start-Process -FilePath $ssh.Source `
+                -ArgumentList $tunArgStr `
+                -WindowStyle Hidden `
+                -RedirectStandardError $XpraTunnelErrLog `
+                -PassThru
+            Set-XpraLowLatencyProcess -Process $tunProc
+        } catch {
+            continue
+        }
+
+        $ready = $false
+        for ($i = 0; $i -lt 40; $i++) {
+            if ($tunProc.HasExited) {
+                break
+            }
+            if (Test-LocalTcpPortListening -Port $localPort) {
+                $ready = $true
+                break
+            }
+            Start-Sleep -Milliseconds 100
+        }
+
+        if ($ready -and (-not $tunProc.HasExited) -and (Test-XpraTunnelEndToEnd -Port $localPort)) {
+            Set-Content -LiteralPath $XpraTunnelPidFile -Value ([string]$tunProc.Id) -Encoding ASCII
+            return @{
+                Pid      = [int]$tunProc.Id
+                Port     = $localPort
+                AuthFile = $authFileSafe
+                Mode     = $attempt.Mode
+            }
+        }
+
+        Stop-XpraProcessTree -ProcessId ([int]$tunProc.Id)
     }
 
-    $ready = $false
-    for ($i = 0; $i -lt 40; $i++) {
-        if ($tunProc.HasExited) {
-            break
-        }
-        if (Test-LocalTcpPortListening -Port $localPort) {
-            $ready = $true
-            break
-        }
-        Start-Sleep -Milliseconds 100
-    }
-
-    if ($ready -and (-not $tunProc.HasExited) -and (Test-XpraTunnelEndToEnd -Port $localPort)) {
-        Set-Content -LiteralPath $XpraTunnelPidFile -Value ([string]$tunProc.Id) -Encoding ASCII
-        return @{
-            Pid      = [int]$tunProc.Id
-            Port     = $localPort
-            AuthFile = $authFileSafe
-        }
-    }
-
-    Stop-XpraProcessTree -ProcessId ([int]$tunProc.Id)
     Remove-Item -LiteralPath $XpraTunnelPidFile -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $XpraAuthFile -Force -ErrorAction SilentlyContinue
     return $null
@@ -628,9 +655,9 @@ function Connect-XpraTransport {
             "--bandwidth-limit=0",
             "--video-scaling=off"
         )
-        if ($encoding -notin @("webp", "jpeg", "png")) {
-            # Prune slow webp/jpeg/png on local tunnel so scroll + lossless rgb24(lz4) + h264 hit 50-60 FPS
-            $argsList += "--encodings=scroll,rgb,h264"
+        if ($encoding -notin @("webp", "jpeg", "png") -and -not [string]::IsNullOrWhiteSpace($perf.Encodings)) {
+            # Apply profile encodings (fast: scroll,rgb eliminates x264 teardown storms; sharp: scroll,rgb,h264)
+            $argsList += "--encodings=$($perf.Encodings)"
         }
         $argsList += $clipFlag
         if ($clipFlag -eq "--clipboard=yes") {

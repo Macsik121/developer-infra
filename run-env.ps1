@@ -686,8 +686,8 @@ else:
 
         $pyExec = @'
 import base64, os, sys
-cmd = base64.b64decode(sys.argv[1]).decode("utf-8")
-disp = sys.argv[2]
+cmd = base64.b64decode(sys.argv[2]).decode("utf-8")
+disp = sys.argv[3] if len(sys.argv) > 3 else ""
 if disp:
     os.environ["DISPLAY"] = disp
     os.environ["BROWSER"] = "/usr/local/bin/devinfra-open-url"
@@ -874,6 +874,16 @@ disable_ipv6 = sys.argv[2] if len(sys.argv) > 2 else "1"
 kb_layouts = sys.argv[3] if len(sys.argv) > 3 else "us,ru"
 disp = sys.argv[4] if len(sys.argv) > 4 else "100"
 
+bbr_modules = pathlib.Path("/etc/modules-load.d/90-devinfra-bbr.conf")
+bbr_modules.parent.mkdir(parents=True, exist_ok=True)
+bbr_modules.write_text(
+    "# Load TCP BBR congestion control and Fair Queueing scheduler on boot (avoids Hyper-V hv_netvsc cubic false retransmits)\n"
+    "tcp_bbr\n"
+    "sch_fq\n"
+)
+os.chown(bbr_modules, 0, 0)
+os.chmod(bbr_modules, 0o644)
+
 perf_sysctl = pathlib.Path("/etc/sysctl.d/90-devinfra-perf.conf")
 perf_sysctl.parent.mkdir(parents=True, exist_ok=True)
 perf_sysctl.write_text(
@@ -882,6 +892,8 @@ perf_sysctl.write_text(
     "vm.vfs_cache_pressure=50\n"
     "vm.dirty_background_ratio=5\n"
     "vm.dirty_ratio=15\n"
+    "net.core.default_qdisc=fq\n"
+    "net.ipv4.tcp_congestion_control=bbr\n"
     "net.ipv4.tcp_slow_start_after_idle=0\n"
     "net.ipv4.tcp_autocorking=0\n"
     "net.ipv4.tcp_no_metrics_save=1\n"
@@ -911,7 +923,29 @@ else:
     subprocess.run(["sysctl", "-w", "net.ipv6.conf.default.disable_ipv6=0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     print("CONFIGURED_IPV6_HARDENING disabled=0")
 
+for kmod in ("tcp_bbr", "sch_fq"):
+    subprocess.run(["modprobe", kmod], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 subprocess.run(["sysctl", "--system"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+# Switch live qdisc on active primary interface immediately (sysctl default_qdisc alone only applies on NIC bring-up)
+primary_iface = "eth0"
+try:
+    rt = subprocess.run(["ip", "route", "show", "default"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=False)
+    for rline in (rt.stdout or "").splitlines():
+        toks = rline.split()
+        if "dev" in toks:
+            idx = toks.index("dev")
+            if idx + 1 < len(toks) and toks[idx + 1]:
+                primary_iface = toks[idx + 1]
+                break
+except Exception:
+    pass
+if shutil.which("tc"):
+    tc_res = subprocess.run(["tc", "qdisc", "replace", "dev", primary_iface, "root", "fq"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=False)
+    if tc_res.returncode == 0:
+        print(f"CONFIGURED_TCP_BBR iface={primary_iface} qdisc=fq cc=bbr")
+    else:
+        print(f"WARN: tc qdisc replace dev {primary_iface} root fq returned {tc_res.returncode}: {(tc_res.stderr or '').strip()}")
 
 # Allow user@<uid>.service (xpra@100.service + Xorg) to run at Nice=-5 without granting sudo to dev
 user_nice_dropin = pathlib.Path("/etc/systemd/system/user@.service.d/90-devinfra-nice.conf")

@@ -692,6 +692,7 @@ function Resolve-XpraPerfProfile {
         $autoRefresh = "0.25"
         $compress    = "1"
         $refreshRate = "60"
+        $encodings   = "scroll,rgb,h264"
     } else {
         # 2560x1600 / 1.6 = exact 1600x1000 (workarea 2560x1504 / 1.6 = exact 1600x940, zero fractional texel drift)
         $scaling     = "1.6"
@@ -701,10 +702,14 @@ function Resolve-XpraPerfProfile {
         $autoRefresh = "0.25"
         $compress    = "1"
         $refreshRate = "60"
+        $encodings   = "scroll,rgb"
     }
 
     if ($Config.ContainsKey("XPRA_DESKTOP_SCALING") -and -not [string]::IsNullOrWhiteSpace($Config["XPRA_DESKTOP_SCALING"])) {
         $scaling = $Config["XPRA_DESKTOP_SCALING"].Trim()
+    }
+    if ($Config.ContainsKey("XPRA_ENCODINGS") -and -not [string]::IsNullOrWhiteSpace($Config["XPRA_ENCODINGS"])) {
+        $encodings = $Config["XPRA_ENCODINGS"].Trim()
     }
     if ($Config.ContainsKey("XPRA_MIN_SPEED") -and ($Config["XPRA_MIN_SPEED"].Trim() -match '^\d{1,3}$')) {
         $minSpeed = $Config["XPRA_MIN_SPEED"].Trim()
@@ -767,10 +772,11 @@ function Resolve-XpraPerfProfile {
         $transport = "tunnel"
     }
 
-    $sigToken = "prof=${rawProfile};tr=${transport};enc=${encoding};gl=${openglMode};vd=${videoDecoders};sc=${scaling};sp=${minSpeed};q=${quality};mq=${minQuality};ar=${autoRefresh};c=${compress};rr=${refreshRate}"
+    $sigToken = "prof=${rawProfile};tr=${transport};enc=${encoding};gl=${openglMode};vd=${videoDecoders};sc=${scaling};sp=${minSpeed};q=${quality};mq=${minQuality};ar=${autoRefresh};c=${compress};rr=${refreshRate};encs=${encodings}"
     return @{
         ProfileName      = $rawProfile
         Encoding         = $encoding
+        Encodings        = $encodings
         OpenGl           = $openglMode
         VideoDecoders    = $videoDecoders
         DesktopScaling   = $scaling

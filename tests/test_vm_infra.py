@@ -160,6 +160,7 @@ class TestVmInfraV2(unittest.TestCase):
             "XPRA_PERF_PROFILE",
             "XPRA_TRANSPORT_MODE",
             "XPRA_DESKTOP_SCALING",
+            "XPRA_ENCODINGS",
             "XPRA_MIN_SPEED",
             "XPRA_QUALITY",
             "XPRA_MIN_QUALITY",
@@ -216,7 +217,13 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("gnome-keyring", ud)
         self.assertIn("libsecret-tools", ud)
         self.assertIn("Default_keyring.keyring", ud)
+        self.assertIn("/etc/modules-load.d/90-devinfra-bbr.conf", ud)
+        self.assertIn("tcp_bbr", ud)
+        self.assertIn("sch_fq", ud)
         self.assertIn("/etc/sysctl.d/90-devinfra-perf.conf", ud)
+        self.assertIn("net.core.default_qdisc=fq", ud)
+        self.assertIn("net.ipv4.tcp_congestion_control=bbr", ud)
+        self.assertIn("tc qdisc replace dev", ud)
         self.assertIn("/etc/systemd/system/user@.service.d/90-devinfra-nice.conf", ud)
         self.assertIn("LimitNICE=-5", ud)
         self.assertIn("/etc/security/limits.d/90-devinfra-nice.conf", ud)
@@ -353,7 +360,7 @@ class TestVmInfraV2(unittest.TestCase):
             "Environment=XPRA_ALPHA=0",
             "Environment=XPRA_BROWSER_ALPHA_FIX=0",
             "Environment=XPRA_VIDEO_SUBREGION=0",
-            "Environment=XPRA_MAX_NONVIDEO_PIXELS=65536",
+            "Environment=XPRA_MAX_NONVIDEO_PIXELS=2097152",
             "Environment=XPRA_SCROLL_MIN_PERCENT=20",
             "Environment=XPRA_BATCH_MIN_DELAY=2",
             "Environment=XPRA_BATCH_START_DELAY=4",
@@ -407,6 +414,10 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("Test-LocalTcpPortListening", app_ps1)
         self.assertIn("GetActiveTcpListeners", app_ps1)
         self.assertIn("ExitOnForwardFailure=yes", app_ps1)
+        self.assertIn("IPQoS=lowdelay", app_ps1)
+        self.assertIn("exec sleep 2147483647", app_ps1)
+        self.assertIn('"-n", "-tt", "-q"', app_ps1)
+        self.assertIn('"-N", "-T"', app_ps1)
         self.assertIn(":127.0.0.1:14599", app_ps1)
         self.assertIn("--password-file=", app_ps1)
         self.assertIn("tcp://127.0.0.1:", app_ps1)
@@ -416,7 +427,7 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("--title=@title@ $titleSuffix", app_ps1)
         self.assertIn("--video-decoders=$($perf.VideoDecoders)", app_ps1)
         self.assertIn("--csc-modules=libyuv,cython", app_ps1)
-        self.assertIn("--encodings=scroll,rgb,h264", app_ps1)
+        self.assertIn("--encodings=$($perf.Encodings)", app_ps1)
         self.assertIn("XPRA_SCROLL_ENCODING", app_ps1)
         self.assertIn("XPRA_B_FRAMES", app_ps1)
         self.assertIn("XPRA_SOCKET_NODELAY", app_ps1)
@@ -481,8 +492,12 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("XPRA_REFRESH_RATE", common_ps1)
         self.assertIn("XPRA_COMPRESS", common_ps1)
         self.assertIn("XPRA_VIDEO_DECODERS", common_ps1)
+        self.assertIn("XPRA_ENCODINGS", common_ps1)
         self.assertIn("all,no-mf,no-gstreamer", common_ps1)
         self.assertIn("enc=${encoding};gl=${openglMode};vd=${videoDecoders}", common_ps1)
+        self.assertIn("encs=${encodings}", common_ps1)
+        self.assertIn('$encodings   = "scroll,rgb"', common_ps1)
+        self.assertIn('$encodings   = "scroll,rgb,h264"', common_ps1)
         self.assertIn("all,no-mf", common_ps1)
         self.assertIn("enc=${encoding};gl=${openglMode};vd=${videoDecoders}", common_ps1)
         self.assertIn('$scaling     = "1.6"', common_ps1)
@@ -593,6 +608,10 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("PermitOpen 127.0.0.1:14599", run_ps1)
         self.assertIn("reset-failed", run_ps1)
         self.assertIn("RESTARTING_XPRA", run_ps1)
+        self.assertIn("90-devinfra-bbr.conf", run_ps1)
+        self.assertIn("net.core.default_qdisc=fq", run_ps1)
+        self.assertIn("net.ipv4.tcp_congestion_control=bbr", run_ps1)
+        self.assertIn('"tc", "qdisc", "replace", "dev", primary_iface, "root", "fq"', run_ps1)
         self.assertIn("net.ipv4.tcp_slow_start_after_idle=0", run_ps1)
         self.assertIn("net.ipv4.tcp_autocorking=0", run_ps1)
         self.assertIn("90-devinfra-nice.conf", run_ps1)
@@ -1015,6 +1034,42 @@ out_force="$(
             text=True,
         )
         self.assertEqual(res.returncode, 0, f"Functional devinfra-xpra-xserver test failed:\n{res.stdout}\n{res.stderr}")
+
+    def test_run_env_exec_py_argv_regression(self):
+        """Bug #3 regression: run-env.ps1 exec $pyExec decodes sys.argv[2] (cmd) and sys.argv[3] (DISPLAY), never sys.argv[1] ($pyExecB64)."""
+        run_ps1 = (REPO_ROOT / "run-env.ps1").read_text(encoding="utf-8")
+        m = re.search(r"\$pyExec\s*=\s*@'\r?\n(.*?)\r?\n'@", run_ps1, flags=re.S)
+        self.assertIsNotNone(m, "Missing $pyExec block in run-env.ps1")
+        py_exec = m.group(1)
+        self.assertIn("sys.argv[2]", py_exec)
+        self.assertIn("sys.argv[3]", py_exec)
+
+        py_b64 = base64.b64encode(py_exec.replace("\r\n", "\n").encode("utf-8")).decode("ascii")
+        cmd_b64 = base64.b64encode(b'printf "OK|%s|%s\\n" "${DISPLAY:-}" "${BROWSER:-}"').decode("ascii")
+        wrapper = "import base64,sys; exec(base64.b64decode(sys.argv[1]))"
+
+        # 1. Dev user path with DISPLAY=:100
+        res_dev = subprocess.run(
+            ["python3", "-c", wrapper, py_b64, cmd_b64, ":100"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_dev.returncode, 0, f"run-env exec dev path failed:\n{res_dev.stderr}")
+        self.assertEqual(res_dev.stdout.strip(), "OK|:100|/usr/local/bin/devinfra-open-url")
+
+        # 2. Admin path with empty DISPLAY argument (and omitted optional arg)
+        for extra in ([""], []):
+            env_clean = dict(os.environ)
+            env_clean.pop("DISPLAY", None)
+            env_clean.pop("BROWSER", None)
+            res_adm = subprocess.run(
+                ["python3", "-c", wrapper, py_b64, cmd_b64] + extra,
+                capture_output=True,
+                text=True,
+                env=env_clean,
+            )
+            self.assertEqual(res_adm.returncode, 0, f"run-env exec admin path failed:\n{res_adm.stderr}")
+            self.assertEqual(res_adm.stdout.strip(), "OK||")
 
 
 if __name__ == "__main__":
