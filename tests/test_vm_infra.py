@@ -165,6 +165,8 @@ class TestVmInfraV2(unittest.TestCase):
             "XPRA_MIN_QUALITY",
             "XPRA_AUTO_REFRESH_DELAY",
             "XPRA_REFRESH_RATE",
+            "XPRA_COMPRESS",
+            "XPRA_VIDEO_DECODERS",
             "WATERFOX_PRIVACY_PRESET",
             "WATERFOX_DEFAULT_PROFILE",
         ]
@@ -207,7 +209,7 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertNotIn("Match User dev", ud)
         self.assertNotIn("rm -f /etc/xdg/systemd/user/xpra@.service", ud)
         self.assertIn("raw.githubusercontent.com/Xpra-org/xpra/master/packaging/repos/noble/xpra-lts.sources", ud)
-        self.assertIn("xpra xpra-x11 xserver-xorg-core xserver-xorg-video-dummy", ud)
+        self.assertIn("xpra xpra-codecs xpra-x11 xserver-xorg-core xserver-xorg-video-dummy", ud)
         self.assertIn("/etc/devinfra/xpra-xorg.conf", ud)
         self.assertIn("/usr/local/bin/devinfra-xpra-xserver", ud)
         self.assertIn("/etc/devinfra/xpra.env", ud)
@@ -319,11 +321,13 @@ class TestVmInfraV2(unittest.TestCase):
             "--speaker=off",
             "--av-sync=no",
             "--xvfb=/usr/local/bin/devinfra-xpra-xserver",
+            "--ssh-upgrade=no",
+            "--encodings=h264,vp9,vp8,scroll,rgb,jpeg,jpega,png,png/P,png/L",
             "--video-encoders=x264,openh264,vpx",
             "--csc-modules=libyuv,cython",
             "--video-scaling=off",
             "--refresh-rate=60",
-            "--compress=0",
+            "--compress=1",
             "--min-speed=95",
             "--bandwidth-detection=no",
             "--bandwidth-limit=0",
@@ -337,6 +341,13 @@ class TestVmInfraV2(unittest.TestCase):
             'umask 077 && od -An -N24 -tx1 /dev/urandom | tr -d "[:space:]"',
             "ExecStopPost=-/bin/rm -f %t/xpra/devinfra-%i.auth",
             "Environment=XPRA_XSERVER_BACKEND=auto",
+            "Environment=XPRA_BROWSER_ALPHA_FIX=0",
+            "Environment=XPRA_VIDEO_SUBREGION=0",
+            "Environment=XPRA_BATCH_MIN_DELAY=5",
+            "Environment=XPRA_REFRESH_ENCODINGS=rgb24,rgb32",
+            "Environment=XPRA_WEBP_EFFICIENCY_CUTOFF=0",
+            "Environment=XPRA_SOCKET_NODELAY=1",
+            "Environment=XPRA_SOCKET_CORK=0",
             "EnvironmentFile=-/etc/devinfra/xpra.env",
             "ExecStop=-/usr/local/bin/app-ctl stop-all",
             "TimeoutStopSec=25",
@@ -355,12 +366,16 @@ class TestVmInfraV2(unittest.TestCase):
         xorg_conf = (REPO_ROOT / "vm/guest/xpra/xorg.conf").read_text(encoding="utf-8")
         for token in (
             'Driver "dummy"',
+            "DacSpeed 30000",
             'Option "ConstantDPI" "true"',
-            "VideoRam 192000",
+            "VideoRam 384000",
+            'Option "ReducedBlanking" "true"',
             'Option "DontVTSwitch" "true"',
             'Option "AutoAddDevices" "false"',
             'Option "AutoEnableDevices" "false"',
             '"2560x1600"',
+            '"2048x1280"',
+            '"1600x1000"',
             '"1707x1067"',
         ):
             self.assertIn(token, xorg_conf, f"Missing {token} in vm/guest/xpra/xorg.conf")
@@ -384,6 +399,12 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("ssh -F $sshCfgSafe", app_ps1)
         self.assertIn("--ssh=$sshCmd", app_ps1)
         self.assertIn("--title=@title@ $titleSuffix", app_ps1)
+        self.assertIn("--video-decoders=$($perf.VideoDecoders)", app_ps1)
+        self.assertIn("--csc-modules=libyuv,cython", app_ps1)
+        self.assertIn("--encodings=h264,vp9,vp8,scroll,rgb,jpeg,jpega,png,png/P,png/L", app_ps1)
+        self.assertIn("XPRA_SCROLL_ENCODING", app_ps1)
+        self.assertIn("XPRA_B_FRAMES", app_ps1)
+        self.assertIn("XPRA_SOCKET_NODELAY", app_ps1)
         self.assertIn("--opengl=$GlMode", app_ps1)
         self.assertIn('"noprobe"', app_ps1)
         self.assertIn("XDG_CACHE_HOME", app_ps1)
@@ -435,7 +456,15 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("aes128-gcm@openssh.com", common_ps1)
         self.assertIn("Compression no", common_ps1)
         self.assertIn("function Resolve-XpraPerfProfile", common_ps1)
+        self.assertIn('"noprobe"', common_ps1)
         self.assertIn("XPRA_REFRESH_RATE", common_ps1)
+        self.assertIn("XPRA_COMPRESS", common_ps1)
+        self.assertIn("XPRA_VIDEO_DECODERS", common_ps1)
+        self.assertIn("all,no-mf,no-gstreamer", common_ps1)
+        self.assertIn("enc=${encoding};gl=${openglMode};vd=${videoDecoders}", common_ps1)
+        self.assertIn("all,no-mf", common_ps1)
+        self.assertIn("enc=${encoding};gl=${openglMode};vd=${videoDecoders}", common_ps1)
+        self.assertIn('$scaling     = "1.6"', common_ps1)
         self.assertIn("function Get-FreeLocalTcpPort", common_ps1)
         self.assertIn('"fast"', common_ps1)
         self.assertIn('"sharp"', common_ps1)

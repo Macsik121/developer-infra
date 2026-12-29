@@ -442,14 +442,10 @@ function Connect-XpraTransport {
 
     $displayNum  = ($Config["XPRA_DISPLAY"] -replace '^:', '')
     $titleSuffix = $Config["XPRA_WINDOW_TITLE_SUFFIX"]
-    $encoding    = if ([string]::IsNullOrWhiteSpace($Config["XPRA_ENCODING"])) { "auto" } else { $Config["XPRA_ENCODING"] }
-    $openglMode  = if ($Config.ContainsKey("XPRA_OPENGL") -and -not [string]::IsNullOrWhiteSpace($Config["XPRA_OPENGL"])) { $Config["XPRA_OPENGL"].Trim().ToLowerInvariant() } else { "noprobe" }
-    # Xpra 6.5.x glprobe.py crashes on Cyrillic Windows profiles (Fontconfig CP1251 stderr -> Python 3.14 UTF-8 UnicodeDecodeError)
-    if ($openglMode -eq "probe" -and ($env:USERPROFILE -match '[^\x00-\x7F]')) {
-        $openglMode = "noprobe"
-    }
-
-    $perf = Resolve-XpraPerfProfile -Config $Config
+    $xpraExe     = Find-XpraClient -Config $Config
+    $perf        = Resolve-XpraPerfProfile -Config $Config -XpraExePath $xpraExe
+    $encoding    = if ([string]::IsNullOrWhiteSpace($perf.Encoding)) { "auto" } else { $perf.Encoding }
+    $openglMode  = if ([string]::IsNullOrWhiteSpace($perf.OpenGl)) { "noprobe" } else { $perf.OpenGl }
 
     $prevClipOn = $false
     $prevSpkOn  = $false
@@ -515,7 +511,6 @@ function Connect-XpraTransport {
         Stop-AllSessionXpraClients -DisplayNum $displayNum
     }
 
-    $xpraExe = Find-XpraClient -Config $Config
     if ([string]::IsNullOrWhiteSpace($xpraExe)) {
         throw "Windows Xpra client not found. Install Xpra (https://xpra.org/trac/wiki/Download) or set XPRA_CLIENT_PATH in devvm.env."
     }
@@ -557,6 +552,8 @@ function Connect-XpraTransport {
         $argsList += @(
             "--title=@title@ $titleSuffix",
             "--encoding=$encoding",
+            "--video-decoders=$($perf.VideoDecoders)",
+            "--csc-modules=libyuv,cython",
             "--opengl=$GlMode",
             "--desktop-scaling=$($perf.DesktopScaling)",
             "--compress=$($perf.Compress)",
@@ -567,9 +564,13 @@ function Connect-XpraTransport {
             "--auto-refresh-delay=$($perf.AutoRefreshDelay)",
             "--bandwidth-detection=no",
             "--bandwidth-limit=0",
-            "--video-scaling=off",
-            $clipFlag
+            "--video-scaling=off"
         )
+        if ($encoding -ne "webp") {
+            # Exclude slow single-threaded libwebp (16-121ms/frame) so scroll + rgb24/lz4 + libturbojpeg hit 60 FPS
+            $argsList += "--encodings=h264,vp9,vp8,scroll,rgb,jpeg,jpega,png,png/P,png/L"
+        }
+        $argsList += $clipFlag
         if ($clipFlag -eq "--clipboard=yes") {
             # Pin X11 CLIPBOARD only (never PRIMARY text highlight) to prevent Win32 clipboard deadlocks in Waterfox
             $argsList += @(
@@ -602,16 +603,23 @@ function Connect-XpraTransport {
     $xpraCacheDirSafe = Get-ShortOrNormalPath -Path $xpraCacheDir
     $xpraLogName      = "xpra-{0}-{1}.log" -f $VmName, ([DateTime]::UtcNow.ToString("yyyyMMdd-HHmmss-fff"))
 
-    $prevPyEnc      = $env:PYTHONIOENCODING
-    $prevRedirOut   = $env:XPRA_REDIRECT_OUTPUT
-    $prevXpraLogDir = $env:XPRA_LOG_DIR
-    $prevXpraLogFn  = $env:XPRA_LOG_FILENAME
-    $prevXdgCache   = $env:XDG_CACHE_HOME
+    $prevPyEnc       = $env:PYTHONIOENCODING
+    $prevRedirOut    = $env:XPRA_REDIRECT_OUTPUT
+    $prevXpraLogDir  = $env:XPRA_LOG_DIR
+    $prevXpraLogFn   = $env:XPRA_LOG_FILENAME
+    $prevXdgCache    = $env:XDG_CACHE_HOME
+    $prevScrollEnc   = $env:XPRA_SCROLL_ENCODING
+    $prevBFrames     = $env:XPRA_B_FRAMES
+    $prevSockNoDelay = $env:XPRA_SOCKET_NODELAY
     $env:PYTHONIOENCODING     = "utf-8:replace"
     $env:XPRA_REDIRECT_OUTPUT = "0"
     $env:XPRA_LOG_DIR         = $xpraLogDirSafe
     $env:XPRA_LOG_FILENAME    = $xpraLogName
     $env:XDG_CACHE_HOME       = $xpraCacheDirSafe
+    # Xpra 6.5 Windows client defaults XPRA_SCROLL_ENCODING=0; enable GPU glBlitFramebuffer scroll + low-latency sockets
+    $env:XPRA_SCROLL_ENCODING = "1"
+    $env:XPRA_B_FRAMES        = "0"
+    $env:XPRA_SOCKET_NODELAY  = "1"
     try {
         if ($ForceForeground) {
             Write-Info "Attaching hardened Xpra transport in foreground (profile=$($perf.ProfileName), scaling=$($perf.DesktopScaling), transport=$activeTransport, $clipFlag, $speakerFlag, opengl=$openglMode, title badge '$titleSuffix')..."
@@ -744,6 +752,9 @@ function Connect-XpraTransport {
         $env:XPRA_LOG_DIR         = $prevXpraLogDir
         $env:XPRA_LOG_FILENAME    = $prevXpraLogFn
         $env:XDG_CACHE_HOME       = $prevXdgCache
+        $env:XPRA_SCROLL_ENCODING = $prevScrollEnc
+        $env:XPRA_B_FRAMES        = $prevBFrames
+        $env:XPRA_SOCKET_NODELAY  = $prevSockNoDelay
     }
 }
 

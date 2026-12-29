@@ -1056,6 +1056,8 @@ try:
         need_pkgs.append("xserver-xorg-core")
     if not (pathlib.Path("/usr/lib/xorg/modules/drivers/dummy_drv.so").is_file() or pathlib.Path("/usr/lib/x86_64-linux-gnu/xorg/modules/drivers/dummy_drv.so").is_file()):
         need_pkgs.append("xserver-xorg-video-dummy")
+    if shutil.which("xpra") and not pathlib.Path("/usr/lib/python3/dist-packages/xpra/codecs/jpeg").is_dir():
+        need_pkgs.append("xpra-codecs")
     if need_pkgs:
         env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
         if bootstrap_proxy:
@@ -1071,7 +1073,7 @@ try:
         )
         if inst_res.returncode == 0:
             print("INSTALLED_GUEST_DEPS " + " ".join(need_pkgs))
-            if "xserver-xorg-core" in need_pkgs or "xserver-xorg-video-dummy" in need_pkgs:
+            if "xserver-xorg-core" in need_pkgs or "xserver-xorg-video-dummy" in need_pkgs or "xpra-codecs" in need_pkgs:
                 xpra_restart_needed = True
         else:
             print(
@@ -1132,7 +1134,7 @@ try:
                 cmd_p = pathlib.Path(f"/proc/{main_pid}/cmdline")
                 if cmd_p.is_file():
                     cmdline = cmd_p.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
-                    if ("--video-encoders=none" in cmdline) or ("127.0.0.1:14599" not in cmdline) or ("--refresh-rate=60" not in cmdline) or ("--compress=0" not in cmdline):
+                    if ("--video-encoders=none" in cmdline) or ("127.0.0.1:14599" not in cmdline) or ("--refresh-rate=60" not in cmdline) or ("--compress=1" not in cmdline) or ("--ssh-upgrade=no" not in cmdline):
                         xpra_restart_needed = True
         if xpra_active and (xpra_restart_needed or not devinfra_auth.is_file()):
             print(f"RESTARTING_XPRA {xpra_unit_name} (applying Xorg Xdummy + low-latency codec + 127.0.0.1:14599 tunnel config)...")

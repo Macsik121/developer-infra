@@ -670,7 +670,10 @@ function Find-XpraClient {
 }
 
 function Resolve-XpraPerfProfile {
-    param([Parameter(Mandatory)][hashtable]$Config)
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [string]$XpraExePath = ""
+    )
     $rawProfile = if ($Config.ContainsKey("XPRA_PERF_PROFILE") -and -not [string]::IsNullOrWhiteSpace($Config["XPRA_PERF_PROFILE"])) {
         $Config["XPRA_PERF_PROFILE"].Trim().ToLowerInvariant()
     } else {
@@ -686,16 +689,17 @@ function Resolve-XpraPerfProfile {
         $minSpeed    = "90"
         $quality     = "85"
         $minQuality  = "65"
-        $autoRefresh = "0.25"
-        $compress    = "0"
+        $autoRefresh = "0.20"
+        $compress    = "1"
         $refreshRate = "60"
     } else {
-        $scaling     = "1.5"
+        # 2560x1600 / 1.6 = exact 1600x1000 (workarea 2560x1504 / 1.6 = exact 1600x940, zero fractional texel drift)
+        $scaling     = "1.6"
         $minSpeed    = "95"
-        $quality     = "60"
-        $minQuality  = "35"
-        $autoRefresh = "0.40"
-        $compress    = "0"
+        $quality     = "75"
+        $minQuality  = "50"
+        $autoRefresh = "0.20"
+        $compress    = "1"
         $refreshRate = "60"
     }
 
@@ -717,6 +721,41 @@ function Resolve-XpraPerfProfile {
     if ($Config.ContainsKey("XPRA_REFRESH_RATE") -and ($Config["XPRA_REFRESH_RATE"].Trim() -match '^\d{2,3}$')) {
         $refreshRate = $Config["XPRA_REFRESH_RATE"].Trim()
     }
+    if ($Config.ContainsKey("XPRA_COMPRESS") -and ($Config["XPRA_COMPRESS"].Trim() -match '^\d$')) {
+        $compress = $Config["XPRA_COMPRESS"].Trim()
+    }
+
+    $encoding = if ($Config.ContainsKey("XPRA_ENCODING") -and -not [string]::IsNullOrWhiteSpace($Config["XPRA_ENCODING"])) {
+        $Config["XPRA_ENCODING"].Trim().ToLowerInvariant()
+    } else {
+        "auto"
+    }
+
+    $openglMode = if ($Config.ContainsKey("XPRA_OPENGL") -and -not [string]::IsNullOrWhiteSpace($Config["XPRA_OPENGL"])) {
+        $Config["XPRA_OPENGL"].Trim().ToLowerInvariant()
+    } else {
+        "noprobe"
+    }
+    # Xpra 6.5.x glprobe.py crashes on Cyrillic Windows profiles (Fontconfig CP1251 stderr -> Python 3.14 UTF-8 UnicodeDecodeError)
+    if ($openglMode -eq "probe" -and ($env:USERPROFILE -match '[^\x00-\x7F]')) {
+        $openglMode = "noprobe"
+    }
+
+    $videoDecoders = ""
+    if ($Config.ContainsKey("XPRA_VIDEO_DECODERS") -and -not [string]::IsNullOrWhiteSpace($Config["XPRA_VIDEO_DECODERS"])) {
+        $videoDecoders = $Config["XPRA_VIDEO_DECODERS"].Trim()
+    } else {
+        $resolvedExe = if (-not [string]::IsNullOrWhiteSpace($XpraExePath)) { $XpraExePath } else { Find-XpraClient -Config $Config }
+        $hasGstCodec = $false
+        if (-not [string]::IsNullOrWhiteSpace($resolvedExe)) {
+            $exeDir = Split-Path -Parent $resolvedExe
+            if ($exeDir -and (Test-Path -LiteralPath (Join-Path $exeDir "lib\xpra\codecs\gstreamer"))) {
+                $hasGstCodec = $true
+            }
+        }
+        # Skip Windows MediaFoundation self-test (avoids 3s mf:av1 startup stall on Intel UHD) while keeping all other HW/SW H.264 High/VPX/AV1 decoders
+        $videoDecoders = if ($hasGstCodec) { "all,no-mf,no-gstreamer" } else { "all,no-mf" }
+    }
 
     $transport = if ($Config.ContainsKey("XPRA_TRANSPORT_MODE") -and -not [string]::IsNullOrWhiteSpace($Config["XPRA_TRANSPORT_MODE"])) {
         $Config["XPRA_TRANSPORT_MODE"].Trim().ToLowerInvariant()
@@ -728,9 +767,12 @@ function Resolve-XpraPerfProfile {
         $transport = "tunnel"
     }
 
-    $sigToken = "prof=${rawProfile};tr=${transport};sc=${scaling};sp=${minSpeed};q=${quality};mq=${minQuality};ar=${autoRefresh};c=${compress};rr=${refreshRate}"
+    $sigToken = "prof=${rawProfile};tr=${transport};enc=${encoding};gl=${openglMode};vd=${videoDecoders};sc=${scaling};sp=${minSpeed};q=${quality};mq=${minQuality};ar=${autoRefresh};c=${compress};rr=${refreshRate}"
     return @{
         ProfileName      = $rawProfile
+        Encoding         = $encoding
+        OpenGl           = $openglMode
+        VideoDecoders    = $videoDecoders
         DesktopScaling   = $scaling
         MinSpeed         = $minSpeed
         Quality          = $quality
