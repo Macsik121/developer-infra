@@ -164,6 +164,7 @@ class TestVmInfraV2(unittest.TestCase):
             "XPRA_QUALITY",
             "XPRA_MIN_QUALITY",
             "XPRA_AUTO_REFRESH_DELAY",
+            "XPRA_REFRESH_RATE",
             "WATERFOX_PRIVACY_PRESET",
             "WATERFOX_DEFAULT_PROFILE",
         ]
@@ -200,9 +201,11 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("systemctl try-reload-or-restart ssh", ud)
         self.assertIn("chown -R dev:users /home/dev/.config /home/dev/.local /home/dev/.waterfox-profiles", ud)
         self.assertIn("linux-modules-extra-$(uname -r)", ud)
-        self.assertIn("AllowTcpForwarding no", ud)
-        self.assertIn("AllowStreamLocalForwarding local", ud)
+        self.assertIn("AllowTcpForwarding local", ud)
+        self.assertIn("PermitOpen 127.0.0.1:14599", ud)
+        self.assertIn("AllowStreamLocalForwarding no", ud)
         self.assertNotIn("Match User dev", ud)
+        self.assertNotIn("rm -f /etc/xdg/systemd/user/xpra@.service", ud)
         self.assertIn("raw.githubusercontent.com/Xpra-org/xpra/master/packaging/repos/noble/xpra-lts.sources", ud)
         self.assertIn("xpra xpra-x11 xserver-xorg-core xserver-xorg-video-dummy", ud)
         self.assertIn("/etc/devinfra/xpra-xorg.conf", ud)
@@ -217,6 +220,9 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("VM_DISABLE_IPV6=__VM_DISABLE_IPV6__", ud)
         self.assertIn("VM_KEYBOARD_LAYOUTS=__VM_KEYBOARD_LAYOUTS__", ud)
         self.assertIn("vm.swappiness=15", ud)
+        self.assertIn("net.ipv4.tcp_slow_start_after_idle=0", ud)
+        self.assertIn("net.ipv4.tcp_autocorking=0", ud)
+        self.assertIn("xpra.socket", ud)
         self.assertIn("- xdg-utils", ud)
         self.assertIn("- zenity", ud)
         self.assertIn("- x11-xkb-utils", ud)
@@ -315,13 +321,21 @@ class TestVmInfraV2(unittest.TestCase):
             "--xvfb=/usr/local/bin/devinfra-xpra-xserver",
             "--video-encoders=x264,openh264,vpx",
             "--csc-modules=libyuv,cython",
-            "--min-speed=90",
+            "--video-scaling=off",
+            "--refresh-rate=60",
+            "--compress=0",
+            "--min-speed=95",
+            "--bandwidth-detection=no",
             "--bandwidth-limit=0",
+            "CPUWeight=200",
+            "IOWeight=200",
             "--system-tray=no",
             "--mdns=no",
             "--bind=auto",
-            "--bind=%t/xpra/devinfra-%i.sock",
+            "--bind-tcp=127.0.0.1:14599,auth=file:filename=%t/xpra/devinfra-%i.auth",
             "ExecStartPre=/bin/mkdir -p %t/xpra",
+            'umask 077 && od -An -N24 -tx1 /dev/urandom | tr -d "[:space:]"',
+            "ExecStopPost=-/bin/rm -f %t/xpra/devinfra-%i.auth",
             "Environment=XPRA_XSERVER_BACKEND=auto",
             "EnvironmentFile=-/etc/devinfra/xpra.env",
             "ExecStop=-/usr/local/bin/app-ctl stop-all",
@@ -331,7 +345,11 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertNotIn("--video-encoders=none", unit)
         self.assertNotIn("--csc-modules=none", unit)
         self.assertNotIn("--dbus-proxy", unit)
-        self.assertNotIn("--bind-tcp", unit)
+        # Strictly loopback-only authenticated TCP bind on non-colliding port 14599 (never 14500 system xpra.socket or 0.0.0.0 / *)
+        self.assertNotIn(":14500", unit)
+        self.assertNotIn("--bind-tcp=0.0.0.0", unit)
+        self.assertNotIn("--bind-tcp=*", unit)
+        self.assertNotIn("--bind-tcp=:", unit)
         self.assertNotIn("EnvironmentFile=-%h/", unit)
 
         xorg_conf = (REPO_ROOT / "vm/guest/xpra/xorg.conf").read_text(encoding="utf-8")
@@ -353,11 +371,16 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("Resolve-XpraPerfProfile", app_ps1)
         self.assertIn("Start-XpraSshTunnel", app_ps1)
         self.assertIn("Stop-XpraTunnelProcess", app_ps1)
-        self.assertIn("Get-GuestXpraSocketPath", app_ps1)
+        self.assertIn("Get-GuestXpraTunnelAuth", app_ps1)
+        self.assertIn("Write-XpraAuthTokenFile", app_ps1)
+        self.assertIn("Test-XpraTunnelEndToEnd", app_ps1)
         self.assertIn("Test-LocalTcpPortListening", app_ps1)
         self.assertIn("GetActiveTcpListeners", app_ps1)
         self.assertIn("ExitOnForwardFailure=yes", app_ps1)
+        self.assertIn(":127.0.0.1:14599", app_ps1)
+        self.assertIn("--password-file=", app_ps1)
         self.assertIn("tcp://127.0.0.1:", app_ps1)
+        self.assertIn("retrying automatically with classic ssh:// transport", app_ps1)
         self.assertIn("ssh -F $sshCfgSafe", app_ps1)
         self.assertIn("--ssh=$sshCmd", app_ps1)
         self.assertIn("--title=@title@ $titleSuffix", app_ps1)
@@ -366,11 +389,15 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("XDG_CACHE_HOME", app_ps1)
         self.assertIn("--desktop-scaling=$($perf.DesktopScaling)", app_ps1)
         self.assertIn("--compress=$($perf.Compress)", app_ps1)
+        self.assertIn("--refresh-rate=$($perf.RefreshRate)", app_ps1)
         self.assertIn("--min-speed=$($perf.MinSpeed)", app_ps1)
         self.assertIn("--quality=$($perf.Quality)", app_ps1)
         self.assertIn("--min-quality=$($perf.MinQuality)", app_ps1)
         self.assertIn("--auto-refresh-delay=$($perf.AutoRefreshDelay)", app_ps1)
+        self.assertIn("--bandwidth-detection=no", app_ps1)
         self.assertIn("--bandwidth-limit=0", app_ps1)
+        self.assertIn("--video-scaling=off", app_ps1)
+        self.assertIn("ProcessPriorityClass]::AboveNormal", app_ps1)
         self.assertIn("--clipboard=no", app_ps1)
         self.assertIn("--clipboard-direction=both", app_ps1)
         self.assertIn("--local-clipboard=CLIPBOARD", app_ps1)
@@ -408,6 +435,7 @@ class TestVmInfraV2(unittest.TestCase):
         self.assertIn("aes128-gcm@openssh.com", common_ps1)
         self.assertIn("Compression no", common_ps1)
         self.assertIn("function Resolve-XpraPerfProfile", common_ps1)
+        self.assertIn("XPRA_REFRESH_RATE", common_ps1)
         self.assertIn("function Get-FreeLocalTcpPort", common_ps1)
         self.assertIn('"fast"', common_ps1)
         self.assertIn('"sharp"', common_ps1)
@@ -506,8 +534,15 @@ class TestVmInfraV2(unittest.TestCase):
             "Interactive SSH must never be assigned to a variable (PowerShell redirects stdout into the variable and hangs the shell)",
         )
         self.assertIn("SYNC_GUEST_OK", run_ps1)
-        self.assertIn("CONFIGURED_SSH_STREAMLOCAL", run_ps1)
+        self.assertIn("os.path.samefile(shadow_unit, canonical_xpra_unit)", run_ps1)
+        self.assertIn("REMOVED_SHADOW_UNIT", run_ps1)
+        self.assertIn("CONFIGURED_SSH_TUNNEL", run_ps1)
+        self.assertIn("PermitOpen 127.0.0.1:14599", run_ps1)
+        self.assertIn("reset-failed", run_ps1)
         self.assertIn("RESTARTING_XPRA", run_ps1)
+        self.assertIn("net.ipv4.tcp_slow_start_after_idle=0", run_ps1)
+        self.assertIn("net.ipv4.tcp_autocorking=0", run_ps1)
+        self.assertIn("xpra.socket", run_ps1)
         self.assertIn("/etc/devinfra/xpra-xorg.conf", run_ps1)
         self.assertIn("/usr/local/bin/devinfra-xpra-xserver", run_ps1)
         self.assertIn("xserver-xorg-core", run_ps1)

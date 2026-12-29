@@ -791,38 +791,64 @@ for it in items:
     os.chmod(dst, int(it["mode"], 8))
     print(f"SYNCED {it['mode']} {dst}")
 
-# Enable local-only SSH StreamLocal forwarding for direct Xpra Unix-socket tunnel (keeps AllowTcpForwarding no; no Match block before UsePAM)
+# Remove only genuine shadowing unit copies (on Ubuntu 24.04 /etc/xdg/systemd/user symlinks to /etc/systemd/user!)
+canonical_xpra_unit = pathlib.Path("/etc/systemd/user/xpra@.service")
+for shadow_unit in (
+    pathlib.Path("/etc/xdg/systemd/user/xpra@.service"),
+    pathlib.Path("/home/dev/.config/systemd/user/xpra@.service"),
+):
+    if shadow_unit.exists() or shadow_unit.is_symlink():
+        try:
+            if canonical_xpra_unit.exists() and os.path.samefile(shadow_unit, canonical_xpra_unit):
+                continue
+        except OSError:
+            pass
+        shadow_unit.unlink()
+        xpra_restart_needed = True
+        print(f"REMOVED_SHADOW_UNIT {shadow_unit}")
+
+# Enable scoped loopback-only SSH tunnel for Xpra (PermitOpen 127.0.0.1:14599; zero LAN/remote forwarding; no Match block before UsePAM)
 sshd_dropin = pathlib.Path("/etc/ssh/sshd_config.d/99-devinfra-hardening.conf")
-if sshd_dropin.is_file():
-    sshd_cur = sshd_dropin.read_text(errors="ignore")
-    if ("AllowStreamLocalForwarding local" not in sshd_cur) or ("Match User dev" in sshd_cur):
-        sshd_new = (
-            "# Hardened SSH configuration for developer-infra v3.0\n"
-            "PermitRootLogin no\n"
-            "PasswordAuthentication no\n"
-            "KbdInteractiveAuthentication no\n"
-            "ChallengeResponseAuthentication no\n"
-            "PubkeyAuthentication yes\n"
-            "AllowUsers dev vmadmin\n"
-            "X11Forwarding no\n"
-            "AllowTcpForwarding no\n"
-            "AllowStreamLocalForwarding local\n"
-            "AllowAgentForwarding no\n"
-            "PermitTunnel no\n"
-            "ClientAliveInterval 30\n"
-            "ClientAliveCountMax 3\n"
-        )
-        backup = sshd_cur
-        sshd_dropin.write_text(sshd_new)
-        os.chown(sshd_dropin, 0, 0)
-        os.chmod(sshd_dropin, 0o644)
-        chk = subprocess.run(["sshd", "-t"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=False)
-        if chk.returncode == 0:
-            subprocess.run(["systemctl", "try-reload-or-restart", "ssh"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-            print("CONFIGURED_SSH_STREAMLOCAL local (AllowTcpForwarding=no)")
-        else:
+sshd_dropin.parent.mkdir(parents=True, exist_ok=True)
+sshd_existed = sshd_dropin.is_file()
+sshd_cur = sshd_dropin.read_text(errors="ignore") if sshd_existed else ""
+if (
+    ("AllowTcpForwarding local" not in sshd_cur)
+    or ("PermitOpen 127.0.0.1:14599" not in sshd_cur)
+    or ("AllowStreamLocalForwarding local" in sshd_cur)
+    or ("Match User dev" in sshd_cur)
+):
+    sshd_new = (
+        "# Hardened SSH configuration for developer-infra v3.0\n"
+        "PermitRootLogin no\n"
+        "PasswordAuthentication no\n"
+        "KbdInteractiveAuthentication no\n"
+        "ChallengeResponseAuthentication no\n"
+        "PubkeyAuthentication yes\n"
+        "AllowUsers dev vmadmin\n"
+        "X11Forwarding no\n"
+        "AllowTcpForwarding local\n"
+        "PermitOpen 127.0.0.1:14599\n"
+        "AllowStreamLocalForwarding no\n"
+        "AllowAgentForwarding no\n"
+        "PermitTunnel no\n"
+        "ClientAliveInterval 30\n"
+        "ClientAliveCountMax 3\n"
+    )
+    backup = sshd_cur
+    sshd_dropin.write_text(sshd_new)
+    os.chown(sshd_dropin, 0, 0)
+    os.chmod(sshd_dropin, 0o644)
+    chk = subprocess.run(["sshd", "-t"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=False)
+    if chk.returncode == 0:
+        subprocess.run(["systemctl", "try-reload-or-restart", "ssh"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        print("CONFIGURED_SSH_TUNNEL PermitOpen=127.0.0.1:14599")
+    else:
+        if sshd_existed:
             sshd_dropin.write_text(backup)
-            print(f"WARN: sshd -t failed after StreamLocal update, reverted: {chk.stderr.strip()}")
+        else:
+            sshd_dropin.unlink(missing_ok=True)
+        print(f"WARN: sshd -t failed after SSH tunnel update, reverted: {chk.stderr.strip()}")
 
 # P0-2: Ensure root-owned /etc/devinfra/xpra.env exists; safely migrate valid clipboard opt-in if present
 sys_xpra_env = pathlib.Path("/etc/devinfra/xpra.env")
@@ -851,11 +877,18 @@ disp = sys.argv[4] if len(sys.argv) > 4 else "100"
 perf_sysctl = pathlib.Path("/etc/sysctl.d/90-devinfra-perf.conf")
 perf_sysctl.parent.mkdir(parents=True, exist_ok=True)
 perf_sysctl.write_text(
-    "# Lean interactive GUI / Xpra VM tuning (prevent premature zram swap thrashing)\n"
+    "# Lean interactive GUI / Xpra VM tuning (prevent zram thrashing + local TCP frame jitter)\n"
     "vm.swappiness=15\n"
     "vm.vfs_cache_pressure=50\n"
     "vm.dirty_background_ratio=5\n"
     "vm.dirty_ratio=15\n"
+    "net.ipv4.tcp_slow_start_after_idle=0\n"
+    "net.ipv4.tcp_autocorking=0\n"
+    "net.ipv4.tcp_no_metrics_save=1\n"
+    "net.core.rmem_max=16777216\n"
+    "net.core.wmem_max=16777216\n"
+    "net.ipv4.tcp_rmem=4096 262144 16777216\n"
+    "net.ipv4.tcp_wmem=4096 262144 16777216\n"
 )
 os.chown(perf_sysctl, 0, 0)
 os.chmod(perf_sysctl, 0o644)
@@ -881,7 +914,10 @@ else:
 subprocess.run(["sysctl", "--system"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 subprocess.run(
     ["systemctl", "disable", "--now",
-     "apt-daily.timer", "apt-daily-upgrade.timer", "motd-news.timer", "snapd.service", "snapd.socket"],
+     "apt-daily.timer", "apt-daily-upgrade.timer", "motd-news.timer",
+     "snapd.service", "snapd.socket", "xpra.socket", "xpra-proxy.service",
+     "unattended-upgrades.service", "fwupd.service", "ModemManager.service",
+     "udisks2.service", "multipathd.service", "multipathd.socket", "packagekit.service"],
     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
 )
 
@@ -1048,6 +1084,24 @@ try:
         subprocess.run(["update-desktop-database", "/usr/share/applications"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     print("CONFIGURED_DEFAULT_BROWSER /usr/local/bin/devinfra-open-url")
 
+    # Ensure user wants symlink targets /etc/systemd/user/xpra@.service cleanly
+    wants_dir = pathlib.Path("/home/dev/.config/systemd/user/default.target.wants")
+    wants_dir.mkdir(parents=True, exist_ok=True)
+    os.chown(wants_dir, dev_uid, dev_gid)
+    wants_link = wants_dir / f"xpra@{disp}.service"
+    if wants_link.is_symlink() or wants_link.exists():
+        try:
+            if not wants_link.is_symlink() or os.readlink(wants_link) != "/etc/systemd/user/xpra@.service":
+                wants_link.unlink()
+                os.symlink("/etc/systemd/user/xpra@.service", wants_link)
+                os.lchown(wants_link, dev_uid, dev_gid)
+                xpra_restart_needed = True
+        except OSError:
+            pass
+    else:
+        os.symlink("/etc/systemd/user/xpra@.service", wants_link)
+        os.lchown(wants_link, dev_uid, dev_gid)
+
     rdir = f"/run/user/{dev_uid}"
     if os.path.isdir(rdir) and shutil.which("runuser"):
         user_env = ["runuser", "-u", "dev", "--", "env", f"XDG_RUNTIME_DIR={rdir}", f"DBUS_SESSION_BUS_ADDRESS=unix:path={rdir}/bus"]
@@ -1059,9 +1113,33 @@ try:
             user_env + ["systemctl", "--user", "is-active", "--quiet", xpra_unit_name],
             check=False,
         ).returncode == 0
-        devinfra_sock = pathlib.Path(f"{rdir}/xpra/devinfra-{disp}.sock")
-        if xpra_active and (xpra_restart_needed or not devinfra_sock.is_socket()):
-            print(f"RESTARTING_XPRA {xpra_unit_name} (applying Xorg Xdummy + low-latency codec/socket config)...")
+        devinfra_auth = pathlib.Path(f"{rdir}/xpra/devinfra-{disp}.auth")
+        if xpra_active and not xpra_restart_needed:
+            show_res = subprocess.run(
+                user_env + ["systemctl", "--user", "show", "-p", "FragmentPath", "-p", "MainPID", xpra_unit_name],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=False,
+            )
+            frag_path = ""
+            main_pid = ""
+            for line in (show_res.stdout or "").splitlines():
+                if line.startswith("FragmentPath="):
+                    frag_path = line.split("=", 1)[1].strip()
+                elif line.startswith("MainPID="):
+                    main_pid = line.split("=", 1)[1].strip()
+            if (not frag_path) or (os.path.realpath(frag_path) != os.path.realpath("/etc/systemd/user/xpra@.service")):
+                xpra_restart_needed = True
+            elif main_pid.isdigit() and int(main_pid) > 0:
+                cmd_p = pathlib.Path(f"/proc/{main_pid}/cmdline")
+                if cmd_p.is_file():
+                    cmdline = cmd_p.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+                    if ("--video-encoders=none" in cmdline) or ("127.0.0.1:14599" not in cmdline) or ("--refresh-rate=60" not in cmdline) or ("--compress=0" not in cmdline):
+                        xpra_restart_needed = True
+        if xpra_active and (xpra_restart_needed or not devinfra_auth.is_file()):
+            print(f"RESTARTING_XPRA {xpra_unit_name} (applying Xorg Xdummy + low-latency codec + 127.0.0.1:14599 tunnel config)...")
+            subprocess.run(user_env + ["systemctl", "--user", "restart", xpra_unit_name], check=False)
+        elif not xpra_active:
+            print(f"STARTING_XPRA {xpra_unit_name} (reset-failed + restart)...")
+            subprocess.run(user_env + ["systemctl", "--user", "reset-failed", xpra_unit_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
             subprocess.run(user_env + ["systemctl", "--user", "restart", xpra_unit_name], check=False)
         if kb_layouts and shutil.which("setxkbmap") and pathlib.Path(f"/tmp/.X11-unix/X{disp}").is_socket():
             subprocess.run(

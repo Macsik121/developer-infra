@@ -84,6 +84,8 @@ if ($Profile -notmatch '^[A-Za-z0-9._-]{1,48}$') {
 
 $XpraPidFile       = Join-Path $Paths.DataDir ("xpra-{0}.pid" -f $VmName)
 $XpraTunnelPidFile = Join-Path $Paths.DataDir ("xpra-{0}.tunnel.pid" -f $VmName)
+$XpraTunnelErrLog  = Join-Path $Paths.DataDir ("xpra-{0}.tunnel.err.log" -f $VmName)
+$XpraAuthFile      = Join-Path $Paths.KeysDir ("xpra-{0}.auth" -f $VmName)
 $XpraFlagsFile     = Join-Path $Paths.DataDir ("xpra-{0}.flags" -f $VmName)
 $XpraOutLog        = Join-Path $Paths.DataDir ("xpra-{0}.out.log" -f $VmName)
 $XpraErrLog        = Join-Path $Paths.DataDir ("xpra-{0}.err.log" -f $VmName)
@@ -125,15 +127,17 @@ function Stop-XpraTunnelProcess {
         }
         Remove-Item -LiteralPath $XpraTunnelPidFile -Force -ErrorAction SilentlyContinue
     }
+    if (Test-Path -LiteralPath $XpraAuthFile) {
+        Remove-Item -LiteralPath $XpraAuthFile -Force -ErrorAction SilentlyContinue
+    }
     try {
         $sshProcs = Get-CimInstance Win32_Process -Filter "Name = 'ssh.exe'" -ErrorAction SilentlyContinue
         foreach ($p in @($sshProcs)) {
             if (-not $p.CommandLine) { continue }
             $cl = [string]$p.CommandLine
-            if ($cl.Contains("127.0.0.1:") -and $cl.Contains("/xpra/") -and $cl.Contains("dev@")) {
-                if ([string]::IsNullOrWhiteSpace($DisplayNum) -or $cl.Contains($DisplayNum)) {
-                    Stop-XpraProcessTree -ProcessId ([int]$p.ProcessId)
-                }
+            $isXpraTun = $cl.Contains("127.0.0.1:") -and $cl.Contains("dev@") -and ($cl.Contains(":127.0.0.1:14599") -or $cl.Contains(":127.0.0.1:14500") -or $cl.Contains("/xpra/"))
+            if ($isXpraTun) {
+                Stop-XpraProcessTree -ProcessId ([int]$p.ProcessId)
             }
         }
     } catch {
@@ -156,14 +160,40 @@ function Test-LocalTcpPortListening {
     return $false
 }
 
-function Get-GuestXpraSocketPath {
+function Test-XpraTunnelEndToEnd {
+    param([Parameter(Mandatory)][int]$Port)
+    $client = $null
+    try {
+        $client = New-Object System.Net.Sockets.TcpClient
+        $ar = $client.BeginConnect([System.Net.IPAddress]::Loopback, $Port, $null, $null)
+        if (-not $ar.AsyncWaitHandle.WaitOne(1000, $false)) {
+            return $false
+        }
+        $client.EndConnect($ar)
+        $sock = $client.Client
+        # If sshd rejected direct-tcpip (PermitOpen / AllowTcpForwarding no), ssh.exe immediately sends TCP FIN.
+        $readable = $sock.Poll(250000, [System.Net.Sockets.SelectMode]::SelectRead)
+        if ($readable -and ($sock.Available -eq 0)) {
+            return $false
+        }
+        return $true
+    } catch {
+        return $false
+    } finally {
+        if ($null -ne $client) {
+            try { $client.Close() } catch {}
+        }
+    }
+}
+
+function Get-GuestXpraTunnelAuth {
     param(
         [Parameter(Mandatory)][string]$Ip,
         [Parameter(Mandatory)][string]$DisplayNum
     )
     $ssh = Get-Command ssh.exe -ErrorAction SilentlyContinue
     if (-not $ssh) { return "" }
-    $probeCmd = "rdir=/run/user/`$(id -u); for s in `$rdir/xpra/devinfra-${DisplayNum}.sock `$rdir/xpra/${DisplayNum}/socket `$rdir/xpra/*-${DisplayNum}; do [ -S `$s ] && printf '%s\n' `$s && exit 0; done; exit 1"
+    $probeCmd = "bash -c 'rdir=/run/user/`$(id -u); af=`$rdir/xpra/devinfra-${DisplayNum}.auth; [ -s `$af ] && (exec 3<>/dev/tcp/127.0.0.1/14599) 2>/dev/null && cat `$af'"
     $sshArgs = @(Get-SshBaseArgs -KeyPath $Paths.DevKeyPath -KnownHostsPath $Paths.KnownHostsPath)
     $sshArgs += "dev@${Ip}"
     $sshArgs += $probeCmd
@@ -176,11 +206,45 @@ function Get-GuestXpraSocketPath {
         $ErrorActionPreference = $prevEap
     }
     if ($rc -ne 0 -or -not $out) { return "" }
-    $sockPath = ([string]($out | Select-Object -First 1)).Trim()
-    if ($sockPath -match '^/[A-Za-z0-9._/-]+$') {
-        return $sockPath
+    $token = ([string]($out | Select-Object -First 1)).Trim()
+    if ($token -match '^[0-9A-Fa-f]{32,128}$') {
+        return $token
     }
     return ""
+}
+
+function Write-XpraAuthTokenFile {
+    param([Parameter(Mandatory)][string]$Token)
+    Ensure-Directory $Paths.KeysDir
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    if (-not (Test-Path -LiteralPath $XpraAuthFile)) {
+        New-Item -ItemType File -Path $XpraAuthFile -Force | Out-Null
+    }
+    Protect-PrivateKeyAcl -KeyPath $XpraAuthFile
+    [System.IO.File]::WriteAllText($XpraAuthFile, $Token, $utf8NoBom)
+    Protect-PrivateKeyAcl -KeyPath $XpraAuthFile
+    $safePath = Get-ShortOrNormalPath -Path $XpraAuthFile
+    if (-not (Test-IsPureAscii $safePath)) {
+        $userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $sidHash = ([BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($userSid))) -replace '-', '').Substring(0, 12).ToLowerInvariant()
+        } finally {
+            $sha.Dispose()
+        }
+        $cacheDir = Join-Path "C:\Users\Public" ("devinfra-keys-" + $sidHash)
+        Ensure-Directory $cacheDir
+        Protect-PrivateKeyAcl -KeyPath $cacheDir
+        $cacheAuth = Join-Path $cacheDir ("xpra-{0}.auth" -f $VmName)
+        if (-not (Test-Path -LiteralPath $cacheAuth)) {
+            New-Item -ItemType File -Path $cacheAuth -Force | Out-Null
+        }
+        Protect-PrivateKeyAcl -KeyPath $cacheAuth
+        [System.IO.File]::WriteAllText($cacheAuth, $Token, $utf8NoBom)
+        Protect-PrivateKeyAcl -KeyPath $cacheAuth
+        $safePath = $cacheAuth
+    }
+    return $safePath
 }
 
 function Start-XpraSshTunnel {
@@ -192,23 +256,30 @@ function Start-XpraSshTunnel {
     $ssh = Get-Command ssh.exe -ErrorAction SilentlyContinue
     if (-not $ssh) { return $null }
 
-    $remoteSock = Get-GuestXpraSocketPath -Ip $Ip -DisplayNum $DisplayNum
-    if ([string]::IsNullOrWhiteSpace($remoteSock)) {
+    $authToken = Get-GuestXpraTunnelAuth -Ip $Ip -DisplayNum $DisplayNum
+    if ([string]::IsNullOrWhiteSpace($authToken)) {
         return $null
     }
 
+    $authFileSafe = Write-XpraAuthTokenFile -Token $authToken
     $localPort = Get-FreeLocalTcpPort
     $tunArgs = @(
         "-F", $SshConfigPath,
         "-N", "-T",
         "-o", "ExitOnForwardFailure=yes",
         "-o", "Compression=no",
-        "-L", "127.0.0.1:${localPort}:${remoteSock}",
+        "-L", "127.0.0.1:${localPort}:127.0.0.1:14599",
         "dev@${Ip}"
     )
     $tunArgStr = ConvertTo-Win32ArgString -ArgList $tunArgs
+    Ensure-Directory $Paths.DataDir
     try {
-        $tunProc = Start-Process -FilePath $ssh.Source -ArgumentList $tunArgStr -WindowStyle Hidden -PassThru
+        $tunProc = Start-Process -FilePath $ssh.Source `
+            -ArgumentList $tunArgStr `
+            -WindowStyle Hidden `
+            -RedirectStandardError $XpraTunnelErrLog `
+            -PassThru
+        try { $tunProc.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::AboveNormal } catch {}
     } catch {
         return $null
     }
@@ -225,18 +296,18 @@ function Start-XpraSshTunnel {
         Start-Sleep -Milliseconds 100
     }
 
-    if ($ready -and (-not $tunProc.HasExited)) {
-        Ensure-Directory $Paths.DataDir
+    if ($ready -and (-not $tunProc.HasExited) -and (Test-XpraTunnelEndToEnd -Port $localPort)) {
         Set-Content -LiteralPath $XpraTunnelPidFile -Value ([string]$tunProc.Id) -Encoding ASCII
         return @{
-            Pid          = [int]$tunProc.Id
-            Port         = $localPort
-            RemoteSocket = $remoteSock
+            Pid      = [int]$tunProc.Id
+            Port     = $localPort
+            AuthFile = $authFileSafe
         }
     }
 
     Stop-XpraProcessTree -ProcessId ([int]$tunProc.Id)
     Remove-Item -LiteralPath $XpraTunnelPidFile -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $XpraAuthFile -Force -ErrorAction SilentlyContinue
     return $null
 }
 
@@ -460,16 +531,21 @@ function Connect-XpraTransport {
         if ($null -ne $tunnelInfo) {
             $activeTransport = "tunnel"
         } else {
-            Write-WarnMsg "Direct SSH StreamLocal tunnel unavailable (run '.\run-env.ps1 sync-guest' to enable); falling back to classic ssh:// transport."
+            Write-WarnMsg "Direct SSH tunnel unavailable (run '.\run-env.ps1 sync-guest' to enable); falling back to classic ssh:// transport."
         }
     }
 
     $buildXpraArgs = {
-        param([string]$GlMode)
-        if ($activeTransport -eq "tunnel" -and $null -ne $tunnelInfo) {
+        param(
+            [string]$GlMode,
+            [string]$TransportMode,
+            [hashtable]$TunInfo
+        )
+        if ($TransportMode -eq "tunnel" -and $null -ne $TunInfo) {
             $argsList = @(
                 "attach",
-                ("tcp://127.0.0.1:{0}" -f $tunnelInfo.Port)
+                ("tcp://127.0.0.1:{0}" -f $TunInfo.Port),
+                ("--password-file={0}" -f $TunInfo.AuthFile)
             )
         } else {
             $argsList = @(
@@ -484,11 +560,14 @@ function Connect-XpraTransport {
             "--opengl=$GlMode",
             "--desktop-scaling=$($perf.DesktopScaling)",
             "--compress=$($perf.Compress)",
+            "--refresh-rate=$($perf.RefreshRate)",
             "--min-speed=$($perf.MinSpeed)",
             "--quality=$($perf.Quality)",
             "--min-quality=$($perf.MinQuality)",
             "--auto-refresh-delay=$($perf.AutoRefreshDelay)",
+            "--bandwidth-detection=no",
             "--bandwidth-limit=0",
+            "--video-scaling=off",
             $clipFlag
         )
         if ($clipFlag -eq "--clipboard=yes") {
@@ -534,13 +613,31 @@ function Connect-XpraTransport {
     $env:XPRA_LOG_FILENAME    = $xpraLogName
     $env:XDG_CACHE_HOME       = $xpraCacheDirSafe
     try {
-        $xpraArgs = & $buildXpraArgs $openglMode
         if ($ForceForeground) {
             Write-Info "Attaching hardened Xpra transport in foreground (profile=$($perf.ProfileName), scaling=$($perf.DesktopScaling), transport=$activeTransport, $clipFlag, $speakerFlag, opengl=$openglMode, title badge '$titleSuffix')..."
             try {
-                $fgArgStr = ConvertTo-Win32ArgString -ArgList $xpraArgs
-                $fgProc = Start-Process -FilePath $xpraExe -ArgumentList $fgArgStr -NoNewWindow -Wait -PassThru
-                return [int]$fgProc.ExitCode
+                $fgStart = Get-Date
+                $fgArgs = & $buildXpraArgs $openglMode $activeTransport $tunnelInfo
+                $fgArgStr = ConvertTo-Win32ArgString -ArgList $fgArgs
+                $fgProc = Start-Process -FilePath $xpraExe -ArgumentList $fgArgStr -NoNewWindow -PassThru
+                try { $fgProc.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::AboveNormal } catch {}
+                $fgProc.WaitForExit()
+                $fgExit = [int]$fgProc.ExitCode
+                $fgElapsedSec = ((Get-Date) - $fgStart).TotalSeconds
+                if ($activeTransport -eq "tunnel" -and $fgExit -ne 0 -and $fgElapsedSec -lt 15) {
+                    Stop-XpraTunnelProcess -DisplayNum $displayNum
+                    $tunnelInfo = $null
+                    $activeTransport = "ssh"
+                    Write-WarnMsg "Direct SSH tunnel failed during attach (exit=$fgExit); retrying automatically with classic ssh:// transport..."
+                    $env:XPRA_LOG_FILENAME = "xpra-{0}-{1}-sshfb.log" -f $VmName, ([DateTime]::UtcNow.ToString("yyyyMMdd-HHmmss-fff"))
+                    $fgArgs = & $buildXpraArgs $openglMode "ssh" $null
+                    $fgArgStr = ConvertTo-Win32ArgString -ArgList $fgArgs
+                    $fgProc = Start-Process -FilePath $xpraExe -ArgumentList $fgArgStr -NoNewWindow -PassThru
+                    try { $fgProc.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::AboveNormal } catch {}
+                    $fgProc.WaitForExit()
+                    return [int]$fgProc.ExitCode
+                }
+                return $fgExit
             } finally {
                 if ($activeTransport -eq "tunnel") {
                     Stop-XpraTunnelProcess -DisplayNum $displayNum
@@ -548,24 +645,44 @@ function Connect-XpraTransport {
             }
         }
 
-        $modesToTry = @($openglMode)
-        if ($openglMode -ne "no") {
-            $modesToTry += "no"
+        $attempts = @()
+        if ($activeTransport -eq "tunnel") {
+            $attempts += @{ Transport = "tunnel"; Gl = $openglMode }
+            $attempts += @{ Transport = "ssh";    Gl = $openglMode }
+            if ($openglMode -ne "no") {
+                $attempts += @{ Transport = "ssh"; Gl = "no" }
+            }
+        } else {
+            $attempts += @{ Transport = "ssh"; Gl = $openglMode }
+            if ($openglMode -ne "no") {
+                $attempts += @{ Transport = "ssh"; Gl = "no" }
+            }
         }
 
         Ensure-Directory $Paths.DataDir
         $lastExit = 1
         $lastErrLog = $XpraErrLog
 
-        foreach ($tryGl in $modesToTry) {
-            if ($tryGl -ne $openglMode) {
-                Write-WarnMsg "Background Xpra client exited early with --opengl=$openglMode; retrying safely with --opengl=no..."
-                $env:XPRA_LOG_FILENAME = "xpra-{0}-{1}-nogl.log" -f $VmName, ([DateTime]::UtcNow.ToString("yyyyMMdd-HHmmss-fff"))
+        for ($aIdx = 0; $aIdx -lt $attempts.Count; $aIdx++) {
+            $tryTransport = [string]$attempts[$aIdx].Transport
+            $tryGl        = [string]$attempts[$aIdx].Gl
+            $tryTunInfo   = if ($tryTransport -eq "tunnel") { $tunnelInfo } else { $null }
+
+            if ($aIdx -gt 0) {
+                if ($activeTransport -eq "tunnel" -and $tryTransport -eq "ssh") {
+                    Stop-XpraTunnelProcess -DisplayNum $displayNum
+                    $tunnelInfo = $null
+                    $activeTransport = "ssh"
+                    Write-WarnMsg "Direct SSH tunnel session exited early (exit=$lastExit); retrying automatically with classic ssh:// transport..."
+                } elseif ($tryGl -ne $openglMode) {
+                    Write-WarnMsg "Background Xpra client exited early with --opengl=$openglMode; retrying safely with --opengl=no..."
+                }
+                $env:XPRA_LOG_FILENAME = "xpra-{0}-{1}-retry{2}.log" -f $VmName, ([DateTime]::UtcNow.ToString("yyyyMMdd-HHmmss-fff")), $aIdx
             } else {
-                Write-Info "Starting background hardened Xpra session (profile=$($perf.ProfileName), scaling=$($perf.DesktopScaling), transport=$activeTransport, $clipFlag, $speakerFlag, opengl=$tryGl, title badge '$titleSuffix')..."
+                Write-Info "Starting background hardened Xpra session (profile=$($perf.ProfileName), scaling=$($perf.DesktopScaling), transport=$tryTransport, $clipFlag, $speakerFlag, opengl=$tryGl, title badge '$titleSuffix')..."
             }
 
-            $argStr = Format-WinArgString -ArgList (& $buildXpraArgs $tryGl)
+            $argStr = Format-WinArgString -ArgList (& $buildXpraArgs $tryGl $tryTransport $tryTunInfo)
             $outLog = $XpraOutLog
             $errLog = $XpraErrLog
             try {
@@ -587,12 +704,13 @@ function Connect-XpraTransport {
                     -PassThru
             }
             $lastErrLog = $errLog
+            try { $proc.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::AboveNormal } catch {}
             Set-Content -LiteralPath $XpraPidFile -Value ([string]$proc.Id) -Encoding ASCII
             Set-Content -LiteralPath $XpraFlagsFile -Value $desiredSig -Encoding ASCII
 
-            # Wait up to 3.5s (Xpra startup/gl init takes ~2-3s) so early crashes are caught immediately
+            # Wait up to 4.5s (Xpra startup/gl init + connect takes ~2-4s) so early connection failures are caught immediately
             $exitedEarly = $false
-            for ($tick = 0; $tick -lt 14; $tick++) {
+            for ($tick = 0; $tick -lt 18; $tick++) {
                 Start-Sleep -Milliseconds 250
                 if ($proc.HasExited) {
                     $exitedEarly = $true
@@ -601,7 +719,7 @@ function Connect-XpraTransport {
             }
 
             if (-not $exitedEarly) {
-                Write-Ok "Background Xpra client running (PID $($proc.Id), profile=$($perf.ProfileName), transport=$activeTransport, opengl=$tryGl, tray icon active). You can launch more apps from this terminal."
+                Write-Ok "Background Xpra client running (PID $($proc.Id), profile=$($perf.ProfileName), transport=$tryTransport, opengl=$tryGl, tray icon active). You can launch more apps from this terminal."
                 return 0
             }
 

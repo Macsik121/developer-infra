@@ -14,14 +14,16 @@ Environment=XPRA_CLIPBOARD_FLAG=--clipboard=no
 Environment=XPRA_SPEAKER_FLAG=--speaker=off
 Environment=XPRA_XSERVER_BACKEND=auto
 EnvironmentFile=-/etc/devinfra/xpra.env
+CPUWeight=200
+IOWeight=200
 ExecStartPre=/bin/mkdir -p %t/xpra
-ExecStartPre=-/bin/rm -f %t/xpra/devinfra-%i.sock
+ExecStartPre=/bin/sh -c 'umask 077 && od -An -N24 -tx1 /dev/urandom | tr -d "[:space:]" > "%t/xpra/devinfra-%i.auth"'
 ExecStart=/usr/bin/xpra start :%i \
   --daemon=no \
   --systemd-run=no \
   --xvfb=/usr/local/bin/devinfra-xpra-xserver \
   --bind=auto \
-  --bind=%t/xpra/devinfra-%i.sock \
+  --bind-tcp=127.0.0.1:14599,auth=file:filename=%t/xpra/devinfra-%i.auth \
   --mdns=no \
   --html=off \
   ${XPRA_CLIPBOARD_FLAG} \
@@ -35,13 +37,18 @@ ExecStart=/usr/bin/xpra start :%i \
   --av-sync=no \
   --video-encoders=x264,openh264,vpx \
   --csc-modules=libyuv,cython \
-  --min-speed=90 \
+  --video-scaling=off \
+  --refresh-rate=60 \
+  --compress=0 \
+  --min-speed=95 \
+  --bandwidth-detection=no \
   --bandwidth-limit=0 \
   --notifications=no \
   --system-tray=no \
   --exit-with-children=no
 ExecStop=-/usr/local/bin/app-ctl stop-all
 ExecStop=/usr/bin/xpra stop :%i
+ExecStopPost=-/bin/rm -f %t/xpra/devinfra-%i.auth
 TimeoutStopSec=25
 Restart=on-failure
 RestartSec=3

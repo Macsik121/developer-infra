@@ -683,18 +683,20 @@ function Resolve-XpraPerfProfile {
 
     if ($rawProfile -eq "sharp") {
         $scaling     = "off"
-        $minSpeed    = "85"
+        $minSpeed    = "90"
         $quality     = "85"
         $minQuality  = "65"
-        $autoRefresh = "0.20"
-        $compress    = "1"
+        $autoRefresh = "0.25"
+        $compress    = "0"
+        $refreshRate = "60"
     } else {
         $scaling     = "1.5"
-        $minSpeed    = "90"
-        $quality     = "65"
-        $minQuality  = "40"
-        $autoRefresh = "0.25"
-        $compress    = "1"
+        $minSpeed    = "95"
+        $quality     = "60"
+        $minQuality  = "35"
+        $autoRefresh = "0.40"
+        $compress    = "0"
+        $refreshRate = "60"
     }
 
     if ($Config.ContainsKey("XPRA_DESKTOP_SCALING") -and -not [string]::IsNullOrWhiteSpace($Config["XPRA_DESKTOP_SCALING"])) {
@@ -712,6 +714,9 @@ function Resolve-XpraPerfProfile {
     if ($Config.ContainsKey("XPRA_AUTO_REFRESH_DELAY") -and ($Config["XPRA_AUTO_REFRESH_DELAY"].Trim() -match '^\d+(\.\d+)?$')) {
         $autoRefresh = $Config["XPRA_AUTO_REFRESH_DELAY"].Trim()
     }
+    if ($Config.ContainsKey("XPRA_REFRESH_RATE") -and ($Config["XPRA_REFRESH_RATE"].Trim() -match '^\d{2,3}$')) {
+        $refreshRate = $Config["XPRA_REFRESH_RATE"].Trim()
+    }
 
     $transport = if ($Config.ContainsKey("XPRA_TRANSPORT_MODE") -and -not [string]::IsNullOrWhiteSpace($Config["XPRA_TRANSPORT_MODE"])) {
         $Config["XPRA_TRANSPORT_MODE"].Trim().ToLowerInvariant()
@@ -723,7 +728,7 @@ function Resolve-XpraPerfProfile {
         $transport = "tunnel"
     }
 
-    $sigToken = "prof=${rawProfile};tr=${transport};sc=${scaling};sp=${minSpeed};q=${quality};mq=${minQuality};ar=${autoRefresh};c=${compress}"
+    $sigToken = "prof=${rawProfile};tr=${transport};sc=${scaling};sp=${minSpeed};q=${quality};mq=${minQuality};ar=${autoRefresh};c=${compress};rr=${refreshRate}"
     return @{
         ProfileName      = $rawProfile
         DesktopScaling   = $scaling
@@ -732,6 +737,7 @@ function Resolve-XpraPerfProfile {
         MinQuality       = $minQuality
         AutoRefreshDelay = $autoRefresh
         Compress         = $compress
+        RefreshRate      = $refreshRate
         TransportMode    = $transport
         SignatureToken   = $sigToken
     }
